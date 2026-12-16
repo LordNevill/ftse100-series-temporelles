@@ -1,0 +1,1058 @@
+---
+title: "Prévision du FTSE 100"
+subtitle: "Projet Advanced Time Series — 3e année"
+author: "ENSAI"
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+output:
+  html_document:
+    theme: flatly
+    highlight: tango
+    toc: true
+    toc_float:
+      collapsed: false
+      smooth_scroll: true
+    toc_depth: 3
+    number_sections: true
+    code_folding: hide
+    df_print: paged
+    fig_width: 10
+    fig_height: 5
+params:
+  data_file: "base_donnees/01_sources_journalieres_alignees.csv"
+  train_end: "2024-12-31"
+  test_start: "2025-01-01"
+  run_deep_learning: FALSE
+editor_options:
+  chunk_output_type: inline
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE, warning = FALSE, message = FALSE,
+  fig.align = "center", cache = FALSE
+)
+options(scipen = 999, digits = 6)
+```
+
+# Préambule {-}
+
+## Packages
+
+```{r packages}
+besoin <- c(
+  "tidyverse", "lubridate", "zoo",          # manipulation
+  "plotly", "DT", "kableExtra",             # restitution
+  "TTR",                                    # indicateurs techniques
+  "tseries", "urca", "forecast", "pracma",  # séries temporelles
+  "fracdiff", "rugarch",                    # mémoire longue et volatilité
+  "lmtest", "dynlm", "sandwich",            # tests économétriques
+  "prophet", "glmnet", "xgboost"            # ML
+)
+
+manquants <- besoin[!besoin %in% rownames(installed.packages())]
+if (length(manquants) > 0) install.packages(manquants, repos = "https://cloud.r-project.org")
+
+invisible(lapply(besoin, library, character.only = TRUE))
+set.seed(42)
+```
+
+## Paramètres de l'étude
+
+```{r parametres}
+TRAIN_END  <- as.Date(params$train_end)
+TEST_START <- as.Date(params$test_start)
+
+theme_set(theme_minimal(base_size = 12))
+PALETTE <- c(reel = "#2c3e50", prevu = "#e74c3c", naif = "#95a5a6",
+             accent = "#18bc9c", alt = "#f39c12")
+
+# Tableau interactif par défaut
+tbl <- function(df, caption = NULL, digits = 4, pageLength = 10) {
+  num <- sapply(df, is.numeric)
+  df[num] <- lapply(df[num], function(x) round(x, digits))
+  DT::datatable(
+    df, caption = caption, rownames = FALSE, extensions = "Buttons",
+    options = list(pageLength = pageLength, dom = "Bfrtip",
+                   buttons = c("copy", "csv", "excel"),
+                   scrollX = TRUE)
+  )
+}
+
+# Tableau statique soigné (pour les petits tableaux de synthèse)
+tbl_static <- function(df, caption = NULL, digits = 4) {
+  kableExtra::kbl(df, caption = caption, digits = digits, booktabs = TRUE) |>
+    kableExtra::kable_styling(bootstrap_options = c("striped", "hover", "condensed"),
+                              full_width = FALSE, position = "center")
+}
+```
+
+---
+
+# Données
+
+## Chargement
+
+Le fichier source réunit, sur le calendrier de cotation du FTSE 100, l'OHLCV de
+l'indice, le taux de change GBP/USD, le Brent et quinze séries macroéconomiques
+trimestrielles de l'OCDE interpolées en fréquence journalière.
+
+```{r chargement}
+
+setwd("C:/Users/NICK-TECH/Desktop/ENSAI 3A/Time series/Projet")
+brut <- readr::read_csv(params$data_file, show_col_types = FALSE) |>
+  mutate(Date = as.Date(Date)) |>
+  arrange(Date) |>
+  filter(!is.na(FTSE_AdjClose))
+
+glimpse(brut, width = 90)
+
+
+```
+
+```{r couverture}
+couverture <- brut |>
+  summarise(across(everything(), ~ sum(!is.na(.x)))) |>
+  pivot_longer(everything(), names_to = "variable", values_to = "n_observations") |>
+  mutate(manquants = nrow(brut) - n_observations,
+         taux_manquant = round(100 * manquants / nrow(brut), 2))
+
+tbl(couverture, "Couverture des variables sources")
+```
+
+## Variable cible
+
+```{r cible}
+df <- brut |>
+  transmute(
+    Date,
+    Open   = FTSE_Open,
+    High   = FTSE_High,
+    Low    = FTSE_Low,
+    Close  = FTSE_AdjClose,
+    Volume = FTSE_Volume,
+    GBPUSD = GBPUSD_Close,
+    Brent  = Brent_Close
+  ) |>
+  bind_cols(brut |> select(starts_with("GBR_"), starts_with("USA_"))) |>
+  mutate(ret = c(NA, diff(log(Close))))
+
+cat("Période :", format(min(df$Date)), "→", format(max(df$Date)),
+    "|", nrow(df), "séances\n")
+```
+
+```{r graph-prix}
+plot_ly(df, x = ~Date) |>
+  add_lines(y = ~Close, name = "Cours de clôture ajusté",
+            line = list(color = PALETTE["reel"], width = 1.2)) |>
+  add_lines(y = ~zoo::rollmean(Close, 250, fill = NA, align = "right"),
+            name = "Moyenne mobile 250 jours",
+            line = list(color = PALETTE["accent"], width = 2, dash = "dot")) |>
+  layout(
+    title = "FTSE 100 — cours de clôture ajusté",
+    xaxis = list(title = "", rangeslider = list(visible = TRUE),
+                 rangeselector = list(buttons = list(
+                   list(count = 1, label = "1 an",  step = "year", stepmode = "backward"),
+                   list(count = 5, label = "5 ans", step = "year", stepmode = "backward"),
+                   list(step = "all", label = "Tout")))),
+    yaxis = list(title = "Points"),
+    hovermode = "x unified",
+    shapes = list(list(type = "line", x0 = TRAIN_END, x1 = TRAIN_END,
+                       y0 = 0, y1 = 1, yref = "paper",
+                       line = list(color = PALETTE["prevu"], dash = "dash")))
+  )
+```
+
+```{r graph-rendements}
+plot_ly(df |> filter(!is.na(ret)), x = ~Date, y = ~ret * 100, type = "scatter",
+        mode = "lines", line = list(color = PALETTE["reel"], width = 0.6),
+        name = "Rendement (%)") |>
+  layout(title = "Rendements logarithmiques journaliers",
+         xaxis = list(title = ""), yaxis = list(title = "%"),
+         hovermode = "x unified")
+```
+
+## Statistiques descriptives
+
+```{r descriptives}
+desc <- tibble(
+  Statistique = c("Observations", "Moyenne", "Écart-type", "Minimum", "Maximum",
+                  "Skewness", "Kurtosis", "Volatilité annualisée (%)"),
+  `Cours` = c(nrow(df), mean(df$Close), sd(df$Close), min(df$Close), max(df$Close),
+              NA, NA, NA),
+  `Rendement (%)` = {
+    r <- na.omit(df$ret) * 100
+    c(length(r), mean(r), sd(r), min(r), max(r),
+      mean((r - mean(r))^3) / sd(r)^3,
+      mean((r - mean(r))^4) / sd(r)^4 - 3,
+      sd(r) * sqrt(252))
+  }
+)
+
+tbl_static(desc, "Statistiques descriptives", digits = 3)
+```
+
+## Tendance et saisonnalité
+
+```{r tendance}
+reg_tendance <- lm(Close ~ seq_along(Close), data = df |> filter(Date <= TRAIN_END))
+s <- summary(reg_tendance)
+
+tibble(
+  Pente = coef(s)[2, 1], `Erreur std` = coef(s)[2, 2],
+  `t` = coef(s)[2, 3], `p-value` = coef(s)[2, 4], `R²` = s$r.squared
+) |> tbl_static("Régression du cours sur le temps (fenêtre d'entraînement)")
+```
+
+```{r saisonnalite}
+saison <- df |>
+  mutate(mois = factor(month(Date), levels = 1:12,
+                       labels = c("Jan","Fev","Mar","Avr","Mai","Juin",
+                                  "Juil","Aout","Sep","Oct","Nov","Dec"))) |>
+  group_by(mois) |>
+  summarise(moyenne = mean(Close), ecart_type = sd(Close), .groups = "drop")
+
+plot_ly(saison, x = ~mois, y = ~moyenne, type = "bar",
+        marker = list(color = PALETTE["accent"]),
+        error_y = list(array = ~ecart_type, color = PALETTE["reel"])) |>
+  layout(title = sprintf("Moyenne mensuelle du cours — amplitude %.2f %% de la moyenne générale",
+                         100 * (max(saison$moyenne) - min(saison$moyenne)) / mean(saison$moyenne)),
+         xaxis = list(title = ""), yaxis = list(title = "Points"))
+```
+
+---
+
+# Construction des variables explicatives
+
+Les indicateurs techniques suivent les formules usuelles de l'analyse technique. Tous les prédicteurs sont **décalés d'une séance**, de sorte que la
+prévision du jour *t* n'utilise que l'information close à *t−1*.
+
+```{r indicateurs}
+hlc <- as.matrix(df[, c("High", "Low", "Close")])
+
+tech <- df |>
+  transmute(
+    Date,
+    High_minus_Low   = High - Low,
+    Close_minus_Open = Close - Open,
+    SMA_5  = TTR::SMA(Close, 5),
+    SMA_10 = TTR::SMA(Close, 10),
+    SMA_20 = TTR::SMA(Close, 20),
+    WMA_5  = TTR::WMA(Close, 5),
+    WMA_10 = TTR::WMA(Close, 10),
+    WMA_20 = TTR::WMA(Close, 20),
+    Momentum = TTR::momentum(Close, n = 9),
+    RSI      = TTR::RSI(Close, n = 14),
+    Volume   = Volume
+  )
+
+stoch <- TTR::stoch(hlc, nFastK = 14, nFastD = 3, nSlowD = 3)
+macd  <- TTR::MACD(df$Close, nFast = 12, nSlow = 26, nSig = 9)
+
+tech <- tech |>
+  mutate(
+    Stochastic_K = stoch[, "fastK"] * 100,
+    Stochastic_D = stoch[, "fastD"] * 100,
+    MACD         = macd[, "macd"],
+    Signal       = macd[, "signal"],
+    WilliamsR    = TTR::WPR(hlc, n = 14) * 100,
+    CCI          = TTR::CCI(hlc, n = 20)
+  )
+
+macro_cols <- names(df)[grepl("^(GBR_|USA_)", names(df))]
+
+panel <- df |>
+  select(Date, Close, ret, GBPUSD, Brent, all_of(macro_cols)) |>
+  mutate(GBPUSD_ret = c(NA, diff(log(GBPUSD))),
+         Brent_ret  = c(NA, diff(log(Brent)))) |>
+  left_join(tech, by = "Date")
+
+predicteurs <- setdiff(names(panel), c("Date", "Close", "ret"))
+
+donnees <- panel |>
+  mutate(across(all_of(predicteurs), ~ dplyr::lag(.x, 1), .names = "{.col}_lag1")) |>
+  select(Date, Close, ret, ends_with("_lag1")) |>
+  tidyr::drop_na()
+
+PRED <- names(donnees)[grepl("_lag1$", names(donnees))]
+MAC  <- PRED[grepl("^(GBR_|USA_)", PRED)]
+MKT  <- PRED[grepl("^(GBPUSD|Brent)", PRED)]
+TEC  <- setdiff(PRED, c(MAC, MKT))
+
+cat(sprintf("Jeu final : %d observations, %d prédicteurs (%d techniques, %d macro, %d marché)\n",
+            nrow(donnees), length(PRED), length(TEC), length(MAC), length(MKT)))
+```
+
+```{r split}
+train <- donnees |> filter(Date <= TRAIN_END)
+test  <- donnees |> filter(Date >= TEST_START)
+
+y_test  <- test$Close
+y_prev  <- donnees$Close[match(test$Date, donnees$Date) - 1]
+rmse_naif <- sqrt(mean((y_test - y_prev)^2))
+
+cat(sprintf("Entraînement : %d obs. | Test : %d obs. | RMSE de la marche aléatoire : %.2f\n",
+            nrow(train), nrow(test), rmse_naif))
+```
+
+## Fonction d'évaluation
+
+Six critères sont retenus. Le **coefficient de Theil** rapporte le RMSE du modèle
+à celui de la marche aléatoire : en dessous de 1 le modèle apporte quelque chose,
+au-dessus il fait pire que de ne rien faire.
+
+```{r metriques}
+evaluer <- function(prevision, modele, protocole = "1 pas") {
+  ok <- is.finite(prevision) & is.finite(y_test)
+  a <- y_test[ok]; b <- prevision[ok]; p <- y_prev[ok]
+  e <- a - b
+  rmse <- sqrt(mean(e^2))
+  tibble(
+    Modele   = modele,
+    Protocole = protocole,
+    RMSE     = rmse,
+    MAE      = mean(abs(e)),
+    MAPE     = 100 * mean(abs(e / a)),
+    R2       = 1 - sum(e^2) / sum((a - mean(a))^2),
+    TheilU   = rmse / sqrt(mean((a - p)^2)),
+    DirAcc   = 100 * mean(sign(a - p) == sign(b - p))
+  )
+}
+
+resultats <- evaluer(y_prev, "Marche aléatoire", "référence")
+```
+
+---
+
+# Analyse de stationnarité et de mémoire
+
+## Tests de racine unitaire
+
+```{r racines-unitaires}
+tester_stationnarite <- function(x, nom) {
+  x <- na.omit(x)
+  adf  <- suppressWarnings(tseries::adf.test(x))
+  kpss <- suppressWarnings(tseries::kpss.test(x, null = "Level"))
+  tibble(Serie = nom,
+         ADF_stat = adf$statistic, ADF_p = adf$p.value,
+         KPSS_stat = kpss$statistic, KPSS_p = kpss$p.value,
+         Conclusion = dplyr::case_when(
+           adf$p.value < 0.05 & kpss$p.value > 0.05 ~ "I(0)",
+           adf$p.value >= 0.05 & kpss$p.value <= 0.05 ~ "I(1)",
+           TRUE ~ "Ambigu"))
+}
+
+tr <- df |> filter(Date <= TRAIN_END)
+
+stationnarite <- bind_rows(
+  tester_stationnarite(log(tr$Close), "Log prix"),
+  tester_stationnarite(tr$ret, "Log rendement"),
+  tester_stationnarite(tr$ret^2, "Rendement au carré"),
+  tester_stationnarite(log(tr$GBPUSD), "Log GBP/USD"),
+  tester_stationnarite(log(tr$Brent), "Log Brent")
+)
+
+tbl_static(stationnarite, "Tests ADF et KPSS sur la fenêtre d'entraînement", digits = 4)
+```
+
+```{r zivot-andrews}
+za <- urca::ur.za(log(tr$Close), model = "intercept", lag = 2)
+cat(sprintf("Zivot-Andrews : statistique %.3f | valeurs critiques 1%%/5%%/10%% : %s\n",
+            za@teststat, paste(round(za@cval, 2), collapse = " / ")))
+cat(sprintf("Rupture détectée à l'observation %d, soit le %s\n",
+            za@bpoint, format(tr$Date[za@bpoint])))
+```
+
+## Exposant de Hurst
+
+```{r hurst}
+h_ret <- pracma::hurstexp(na.omit(tr$ret), display = FALSE)
+h_abs <- pracma::hurstexp(abs(na.omit(tr$ret)), display = FALSE)
+
+hurst <- tibble(
+  Methode = c("R/S simple", "R/S corrigé", "Hurst empirique",
+              "Hurst empirique corrigé", "Hurst théorique"),
+  Rendements = unlist(h_ret[c("Hs", "Hrs", "He", "Hal", "Ht")]),
+  `Rendements absolus` = unlist(h_abs[c("Hs", "Hrs", "He", "Hal", "Ht")])
+)
+
+tbl_static(hurst, "Exposant de Hurst", digits = 4)
+```
+
+> **Lecture.** Un exposant proche de 0,5 signale une absence de mémoire. Sur les
+> rendements, les estimateurs se situent autour de 0,5 : le FARIMA n'a rien à
+> capter sur la moyenne conditionnelle. Sur les rendements absolus, ils dépassent
+> nettement 0,5 : la volatilité, elle, présente une mémoire longue, ce qui justifie
+> les modèles GARCH.
+
+## Autocorrélations
+
+```{r acf}
+acf_data <- function(x, lag.max = 40, nom) {
+  a <- acf(na.omit(x), lag.max = lag.max, plot = FALSE)
+  tibble(lag = as.numeric(a$lag), acf = as.numeric(a$acf), serie = nom)
+}
+
+acf_tbl <- bind_rows(acf_data(tr$ret, nom = "Rendements"),
+                     acf_data(tr$ret^2, nom = "Rendements au carré")) |>
+  filter(lag > 0)
+
+seuil <- 1.96 / sqrt(nrow(tr))
+
+plot_ly(acf_tbl, x = ~lag, y = ~acf, color = ~serie, type = "bar",
+        colors = c(PALETTE[["reel"]], PALETTE[["prevu"]])) |>
+  layout(title = "Autocorrélogrammes empiriques",
+         xaxis = list(title = "Retard"), yaxis = list(title = "ACF"),
+         barmode = "group",
+         shapes = list(
+           list(type = "line", x0 = 0, x1 = 40, y0 = seuil,  y1 = seuil,
+                line = list(dash = "dash", color = "grey")),
+           list(type = "line", x0 = 0, x1 = 40, y0 = -seuil, y1 = -seuil,
+                line = list(dash = "dash", color = "grey"))))
+```
+
+---
+
+# Modèles sans covariables
+
+## ARMA
+
+La recherche d'ordres balaie *p* et *q* de 0 à 6 et ne retient que les
+spécifications dont les résidus passent le test de Ljung-Box, en minimisant
+ensuite l'AIC.
+
+```{r arma-grille}
+r_train <- train$ret
+grille <- expand_grid(p = 0:6, q = 0:6) |> filter(p + q > 0)
+
+eval_arma <- function(p, q) {
+  fit <- tryCatch(forecast::Arima(r_train, order = c(p, 0, q), method = "CSS-ML"),
+                  error = function(e) NULL)
+  if (is.null(fit)) return(tibble(p = p, q = q, aic = NA, lb_p = NA))
+  lb <- Box.test(residuals(fit), lag = 10, type = "Ljung-Box", fitdf = p + q)
+  tibble(p = p, q = q, aic = fit$aic, lb_p = lb$p.value)
+}
+
+res_grille <- purrr::pmap_dfr(grille, eval_arma) |>
+  filter(!is.na(aic), lb_p > 0.05) |>
+  arrange(aic)
+
+tbl(head(res_grille, 10), "Dix meilleures spécifications ARMA validées par Ljung-Box")
+
+P_OPT <- res_grille$p[1]; Q_OPT <- res_grille$q[1]
+fit_arma <- forecast::Arima(r_train, order = c(P_OPT, 0, Q_OPT))
+cat(sprintf("Modèle retenu : ARMA(%d,%d), AIC = %.1f\n", P_OPT, Q_OPT, fit_arma$aic))
+```
+
+```{r arma-previsions}
+# Prévision à un pas : paramètres figés, modèle réalimenté séance après séance
+fit_plein <- forecast::Arima(donnees$ret, model = fit_arma)
+ret_chapeau <- as.numeric(fitted(fit_plein))
+idx_test <- match(test$Date, donnees$Date)
+prev_arma <- y_prev * exp(ret_chapeau[idx_test])
+
+# Prévision multi-pas : tout l'horizon depuis la fin de l'entraînement
+fc <- forecast::forecast(fit_arma, h = nrow(test))
+prev_arma_multi <- tail(train$Close, 1) * exp(cumsum(as.numeric(fc$mean)))
+
+resultats <- bind_rows(
+  resultats,
+  evaluer(prev_arma,       sprintf("ARMA(%d,%d)", P_OPT, Q_OPT), "1 pas"),
+  evaluer(prev_arma_multi, sprintf("ARMA(%d,%d)", P_OPT, Q_OPT), "multi-pas")
+)
+
+tbl_static(tail(resultats, 2), "ARMA : effet du protocole de prévision")
+```
+
+> L'écart entre les deux lignes ne tient pas au modèle mais à l'horizon. Comparer
+> un modèle évalué en multi-pas à un modèle évalué à un pas revient à comparer des
+> protocoles, pas des modèles.
+
+## FARIMA
+
+```{r farima}
+fd <- fracdiff::fracdiff(na.omit(r_train), nar = 1, nma = 1)
+cat(sprintf("Paramètre de différenciation fractionnaire d = %.4f (écart-type %.4f)\n",
+            fd$d, fd$stderror.dpq[1]))
+
+serie_fd <- fracdiff::diffseries(donnees$ret, d = fd$d)
+fit_fd_train <- forecast::Arima(serie_fd[donnees$Date <= TRAIN_END], order = c(1, 0, 1))
+fit_fd_plein <- forecast::Arima(serie_fd, model = fit_fd_train)
+
+# reconstruction du rendement à partir de la série fractionnairement différenciée
+poids <- numeric(0); w <- 1; k <- 1
+repeat {
+  w <- -w * (fd$d - k + 1) / k
+  if (abs(w) < 1e-5 || k > 300) break
+  poids <- c(poids, w); k <- k + 1
+}
+fd_chapeau <- as.numeric(fitted(fit_fd_plein))
+ret_farima <- rep(NA_real_, nrow(donnees))
+for (t in (length(poids) + 1):nrow(donnees)) {
+  hist <- rev(donnees$ret[(t - length(poids)):(t - 1)])
+  ret_farima[t] <- fd_chapeau[t] - sum(poids * hist)
+}
+prev_farima <- y_prev * exp(ret_farima[idx_test])
+
+resultats <- bind_rows(resultats, evaluer(prev_farima, "FARIMA", "1 pas"))
+```
+
+## Famille GARCH
+
+Vingt-quatre combinaisons croisant trois spécifications de variance, deux ordres
+et quatre lois d'innovation.
+
+```{r garch-grille, results='hide'}
+specs <- expand_grid(
+  modele = c("sGARCH", "eGARCH", "gjrGARCH"),
+  ordre  = list(c(1, 1), c(1, 2)),
+  loi    = c("norm", "std", "sstd", "ged")
+)
+
+ajuster_garch <- function(modele, ordre, loi) {
+  spec <- rugarch::ugarchspec(
+    variance.model = list(model = modele, garchOrder = ordre),
+    mean.model     = list(armaOrder = c(0, 0), include.mean = TRUE),
+    distribution.model = loi
+  )
+  fit <- tryCatch(rugarch::ugarchfit(spec, r_train * 100, solver = "hybrid"),
+                  error = function(e) NULL)
+  if (is.null(fit) || fit@fit$convergence != 0) return(NULL)
+  z <- as.numeric(rugarch::residuals(fit, standardize = TRUE))
+  tibble(
+    Modele = sprintf("%s(%d,%d)", modele, ordre[1], ordre[2]),
+    Loi = loi,
+    AIC = rugarch::infocriteria(fit)[1],
+    BIC = rugarch::infocriteria(fit)[2],
+    LB10_z  = Box.test(z, lag = 10, type = "Ljung-Box")$p.value,
+    LB10_z2 = Box.test(z^2, lag = 10, type = "Ljung-Box")$p.value,
+    JB_p    = tseries::jarque.bera.test(z)$p.value
+  )
+}
+
+table_garch <- purrr::pmap_dfr(specs, ajuster_garch) |> arrange(AIC)
+```
+
+```{r garch-table}
+tbl(table_garch, "Les vingt-quatre spécifications GARCH, classées par AIC")
+```
+
+```{r garch-meilleur}
+meilleur <- table_garch[1, ]
+cat(sprintf("Spécification retenue : %s, loi %s (AIC = %.1f)\n",
+            meilleur$Modele, meilleur$Loi, meilleur$AIC))
+
+mod_nom  <- sub("\\(.*", "", meilleur$Modele)
+ordre_g  <- as.numeric(strsplit(gsub(".*\\(|\\)", "", meilleur$Modele), ",")[[1]])
+
+spec_opt <- rugarch::ugarchspec(
+  variance.model = list(model = mod_nom, garchOrder = ordre_g),
+  mean.model     = list(armaOrder = c(0, 0), include.mean = TRUE),
+  distribution.model = meilleur$Loi
+)
+fit_opt <- rugarch::ugarchfit(spec_opt, r_train * 100, solver = "hybrid")
+knitr::kable(round(fit_opt@fit$matcoef, 5), caption = "Coefficients estimés") |>
+  kableExtra::kable_styling(full_width = FALSE)
+```
+
+```{r garch-volatilite}
+# filtrage causal sur tout l'échantillon avec les paramètres d'entraînement
+spec_fige <- spec_opt
+rugarch::setfixed(spec_fige) <- as.list(rugarch::coef(fit_opt))
+filtre <- rugarch::ugarchfilter(spec_fige, donnees$ret * 100)
+sigma_cond <- as.numeric(rugarch::sigma(filtre))
+
+vol_tbl <- tibble(Date = donnees$Date,
+                  sigma = sigma_cond,
+                  rendement_abs = abs(donnees$ret) * 100)
+
+plot_ly(vol_tbl, x = ~Date) |>
+  add_lines(y = ~rendement_abs, name = "|rendement| (%)",
+            line = list(color = "lightgrey", width = 0.5)) |>
+  add_lines(y = ~sigma, name = "Volatilité conditionnelle",
+            line = list(color = PALETTE[["prevu"]], width = 1.5)) |>
+  layout(title = sprintf("Volatilité conditionnelle — %s, loi %s",
+                         meilleur$Modele, meilleur$Loi),
+         xaxis = list(title = "", rangeslider = list(visible = TRUE)),
+         yaxis = list(title = "%"), hovermode = "x unified")
+```
+
+---
+
+# Modèles avec covariables
+
+## Causalité de Granger
+
+Le test examine les deux sens. Une variable n'est utilisable dans un ARDL que si
+elle est **exogène** : le rendement ne doit pas la causer en retour.
+
+```{r granger}
+candidats <- c(MAC, MKT, "MACD_lag1", "RSI_lag1", "Volume_lag1", "CCI_lag1")
+candidats <- intersect(candidats, names(train))
+
+granger <- purrr::map_dfr(candidats, function(v) {
+  d <- train |> select(ret, all_of(v)) |> tidyr::drop_na()
+  names(d) <- c("y", "x")
+  p1 <- tryCatch(lmtest::grangertest(y ~ x, order = 3, data = d)$`Pr(>F)`[2], error = function(e) NA)
+  p2 <- tryCatch(lmtest::grangertest(x ~ y, order = 3, data = d)$`Pr(>F)`[2], error = function(e) NA)
+  tibble(Variable = v, `x cause le rendement` = p1,
+         `le rendement cause x` = p2, Exogene = !is.na(p2) && p2 > 0.05)
+}) |> arrange(`x cause le rendement`)
+
+tbl(granger, "Tests de causalité de Granger à trois retards")
+```
+
+```{r granger-graph}
+plot_ly(granger |> slice_head(n = 12),
+        x = ~`x cause le rendement`, y = ~reorder(Variable, -`x cause le rendement`),
+        type = "bar", orientation = "h",
+        marker = list(color = ~ifelse(`x cause le rendement` < 0.05,
+                                      PALETTE[["prevu"]], PALETTE[["naif"]]))) |>
+  layout(title = "p-value du test « x cause le rendement du FTSE »",
+         xaxis = list(title = "p-value"), yaxis = list(title = ""),
+         shapes = list(list(type = "line", x0 = 0.05, x1 = 0.05, y0 = -0.5, y1 = 11.5,
+                            line = list(dash = "dash", color = PALETTE[["reel"]]))))
+```
+
+## ARDL
+
+```{r ardl}
+exogenes <- granger |> filter(Exogene) |> pull(Variable)
+
+if (length(exogenes) > 0) {
+  v <- exogenes[1]
+  d_ardl <- train |> select(ret, all_of(v)) |> tidyr::drop_na()
+  names(d_ardl) <- c("y", "x")
+  mod_ardl <- dynlm::dynlm(y ~ L(y, 1:3) + x + L(x, 1:3),
+                           data = ts(d_ardl, frequency = 1))
+  s_ardl <- summary(mod_ardl)
+
+  knitr::kable(round(coef(s_ardl), 6),
+               caption = sprintf("ARDL(3,3) — variable exogène : %s", v)) |>
+    kableExtra::kable_styling(full_width = FALSE)
+
+  cat(sprintf("\nDurbin-Watson : %.4f (p = %.4f)\n",
+              lmtest::dwtest(mod_ardl)$statistic, lmtest::dwtest(mod_ardl)$p.value))
+} else {
+  cat("Aucune variable exogène au sens de Granger : l'ARDL n'est pas applicable.\n")
+}
+```
+
+## ARMAX
+
+```{r armax}
+choisir_exogenes <- function(pool, k_max = 4) {
+  meilleur <- NULL
+  for (k in 2:k_max) {
+    for (combo in combn(pool, k, simplify = FALSE)) {
+      X <- as.matrix(train[, combo])
+      fit <- tryCatch(forecast::Arima(r_train, order = c(P_OPT, 0, Q_OPT), xreg = X),
+                      error = function(e) NULL)
+      if (is.null(fit)) next
+      sc <- sqrt(mean(residuals(fit)^2))
+      if (is.null(meilleur) || sc < meilleur$score)
+        meilleur <- list(score = sc, combo = combo, fit = fit)
+    }
+  }
+  meilleur
+}
+
+pool <- head(granger$Variable, 7)
+sel <- choisir_exogenes(pool)
+cat("Variables exogènes retenues :", paste(sel$combo, collapse = ", "), "\n")
+
+X_plein <- as.matrix(donnees[, sel$combo])
+fit_armax_plein <- forecast::Arima(donnees$ret, model = sel$fit, xreg = X_plein)
+prev_armax <- y_prev * exp(as.numeric(fitted(fit_armax_plein))[idx_test])
+
+resultats <- bind_rows(resultats, evaluer(prev_armax, "ARMAX", "1 pas"))
+```
+
+## Prophet
+
+Les régresseurs retenus suivent la règle usuelle : corrélation supérieure à 0,6
+avec l'indice, et décorrélation mutuelle.
+
+```{r prophet, results='hide'}
+cor_cible <- sapply(train[PRED], function(x) abs(cor(x, train$Close, use = "complete.obs")))
+cands <- names(sort(cor_cible[cor_cible > 0.6], decreasing = TRUE))
+
+garder <- character(0)
+for (c_ in cands) {
+  if (all(sapply(garder, function(g) abs(cor(train[[c_]], train[[g]], use = "complete.obs")) < 0.6)))
+    garder <- c(garder, c_)
+}
+
+d_prophet <- donnees |> transmute(ds = Date, y = Close) |>
+  bind_cols(donnees[, garder, drop = FALSE])
+
+m <- prophet::prophet(yearly.seasonality = TRUE, weekly.seasonality = TRUE,
+                      daily.seasonality = FALSE)
+for (g in garder) m <- prophet::add_regressor(m, g)
+m <- prophet::fit.prophet(m, d_prophet |> filter(ds <= TRAIN_END))
+fc_prophet <- predict(m, d_prophet)
+prev_prophet <- fc_prophet$yhat[match(test$Date, as.Date(fc_prophet$ds))]
+```
+
+```{r prophet-res}
+cat("Régresseurs retenus :", paste(garder, collapse = ", "), "\n")
+resultats <- bind_rows(resultats, evaluer(prev_prophet, "Prophet", "1 pas"))
+prophet::prophet_plot_components(m, fc_prophet)
+```
+
+---
+
+# Apprentissage statistique
+
+## Régression Ridge
+
+Cinq configurations sont comparées, en faisant varier le bloc de variables et la
+nature de la cible.
+
+```{r ridge}
+ajuster_ridge <- function(cols, cible = c("rendement", "niveau"), libelle) {
+  cible <- match.arg(cible)
+  Xtr <- as.matrix(train[, cols]); Xte <- as.matrix(test[, cols])
+  mu <- colMeans(Xtr); sdv <- apply(Xtr, 2, sd); sdv[sdv == 0] <- 1
+  Xtr <- scale(Xtr, mu, sdv); Xte <- scale(Xte, mu, sdv)
+  ytr <- if (cible == "rendement") train$ret else train$Close
+  cv <- glmnet::cv.glmnet(Xtr, ytr, alpha = 0, nfolds = 10)
+  p <- as.numeric(predict(cv, newx = Xte, s = "lambda.min"))
+  prev <- if (cible == "rendement") y_prev * exp(p) else p
+  list(resultat = evaluer(prev, libelle, "1 pas"), modele = cv, prevision = prev)
+}
+
+configs <- list(
+  list(cols = PRED,          cible = "rendement", lib = "Ridge — toutes variables"),
+  list(cols = c(MAC, MKT),   cible = "rendement", lib = "Ridge — macro + marché"),
+  list(cols = MAC,           cible = "rendement", lib = "Ridge — macro seule"),
+  list(cols = MKT,           cible = "rendement", lib = "Ridge — marché seul"),
+  list(cols = PRED,          cible = "niveau",    lib = "Ridge — cible niveau")
+)
+
+ridge_out <- purrr::map(configs, ~ ajuster_ridge(.x$cols, .x$cible, .x$lib))
+resultats <- bind_rows(resultats, purrr::map_dfr(ridge_out, "resultat"))
+
+tbl_static(purrr::map_dfr(ridge_out, "resultat"), "Configurations de la régression Ridge")
+```
+
+```{r ridge-importance}
+cv_complet <- ridge_out[[1]]$modele
+coefs <- as.matrix(coef(cv_complet, s = "lambda.min"))
+imp <- tibble(Variable = rownames(coefs)[-1], Coefficient = abs(coefs[-1, 1])) |>
+  arrange(desc(Coefficient)) |> slice_head(n = 15)
+
+plot_ly(imp, x = ~Coefficient, y = ~reorder(Variable, Coefficient),
+        type = "bar", orientation = "h",
+        marker = list(color = PALETTE[["accent"]])) |>
+  layout(title = "Importance des variables — coefficients Ridge standardisés",
+         xaxis = list(title = "|coefficient|"), yaxis = list(title = ""))
+```
+
+## Gradient boosting
+
+```{r xgboost}
+Xtr <- as.matrix(train[, PRED]); Xte <- as.matrix(test[, PRED])
+
+modele_xgb <- xgboost::xgboost(
+  data = Xtr, label = train$ret, nrounds = 300, max_depth = 3, eta = 0.05,
+  objective = "reg:squarederror", verbose = 0
+)
+prev_xgb <- y_prev * exp(predict(modele_xgb, Xte))
+resultats <- bind_rows(resultats, evaluer(prev_xgb, "Gradient boosting", "1 pas"))
+```
+
+## LSTM et GRU
+
+Les réseaux récurrents sont encadrés par un paramètre : ils ne s'exécutent que si
+`run_deep_learning` vaut `TRUE` et si Keras est installé, l'installation de
+TensorFlow étant lourde.
+
+```{r keras, eval=params$run_deep_learning}
+library(keras3)
+
+FENETRE <- 60
+
+preparer <- function(cols, cible_rendement = TRUE) {
+  X <- as.matrix(donnees[, cols])
+  y <- if (cible_rendement) donnees$ret else donnees$Close
+  i_tr <- donnees$Date <= TRAIN_END
+  mu <- colMeans(X[i_tr, ]); sdv <- apply(X[i_tr, ], 2, sd); sdv[sdv == 0] <- 1
+  Xs <- scale(X, mu, sdv)
+  ym <- mean(y[i_tr]); ys <- sd(y[i_tr]); yz <- (y - ym) / ys
+
+  fenetrer <- function(sel) {
+    idx <- which(sel)[which(sel) >= FENETRE]
+    arr <- array(0, dim = c(length(idx), FENETRE, ncol(Xs)))
+    for (j in seq_along(idx)) arr[j, , ] <- Xs[(idx[j] - FENETRE + 1):idx[j], ]
+    list(x = arr, y = yz[idx], dates = donnees$Date[idx])
+  }
+  list(tr = fenetrer(i_tr), te = fenetrer(!i_tr), ym = ym, ys = ys)
+}
+
+entrainer_rnn <- function(type = c("lstm", "gru"), cols = PRED) {
+  type <- match.arg(type)
+  d <- preparer(cols)
+  couche <- if (type == "lstm") layer_lstm else layer_gru
+  modele <- keras_model_sequential(input_shape = c(FENETRE, length(cols))) |>
+    couche(units = 64, return_sequences = TRUE, dropout = 0.2) |>
+    couche(units = 64, dropout = 0.2) |>
+    layer_dense(units = 32, activation = "relu") |>
+    layer_dense(units = 1)
+  modele |> compile(optimizer = optimizer_adam(1e-3), loss = "mse")
+  modele |> fit(d$tr$x, d$tr$y, epochs = 60, batch_size = 64,
+                validation_split = 0.1, verbose = 0,
+                callbacks = list(callback_early_stopping(patience = 8,
+                                                         restore_best_weights = TRUE)))
+  p <- as.numeric(predict(modele, d$te$x, verbose = 0)) * d$ys + d$ym
+  prev <- rep(NA_real_, length(y_test))
+  m <- match(d$te$dates, test$Date)
+  prev[m[!is.na(m)]] <- (y_prev * exp(p))[!is.na(m)]
+  prev
+}
+
+resultats <- bind_rows(
+  resultats,
+  evaluer(entrainer_rnn("lstm"), "LSTM", "1 pas"),
+  evaluer(entrainer_rnn("gru"),  "GRU",  "1 pas")
+)
+```
+
+```{r keras-absent, eval=!params$run_deep_learning, echo=FALSE, results='asis'}
+cat("> Les réseaux récurrents n'ont pas été exécutés. Passez `run_deep_learning: TRUE`",
+    "dans l'en-tête YAML après avoir installé `keras3` et TensorFlow.\n")
+```
+
+---
+
+# Comparaison des modèles
+
+```{r comparaison}
+classement <- resultats |> arrange(RMSE)
+tbl(classement, "Tous les modèles, classés par RMSE croissant", pageLength = 20)
+```
+
+```{r graph-theil}
+plot_ly(classement |> filter(TheilU < 5),
+        x = ~TheilU, y = ~reorder(paste(Modele, Protocole, sep = " — "), -TheilU),
+        type = "bar", orientation = "h",
+        marker = list(color = ~ifelse(TheilU < 1, PALETTE[["accent"]], PALETTE[["naif"]]))) |>
+  layout(title = "Coefficient de Theil — en dessous de 1, le modèle bat la marche aléatoire",
+         xaxis = list(title = "Theil U"), yaxis = list(title = ""),
+         shapes = list(list(type = "line", x0 = 1, x1 = 1, y0 = -0.5,
+                            y1 = nrow(classement) - 0.5,
+                            line = list(dash = "dash", color = PALETTE[["prevu"]]))))
+```
+
+```{r graph-direction}
+plot_ly(classement |> filter(Modele != "Marche aléatoire"),
+        x = ~DirAcc, y = ~reorder(paste(Modele, Protocole, sep = " — "), DirAcc),
+        type = "bar", orientation = "h",
+        marker = list(color = ~ifelse(DirAcc > 50, PALETTE[["accent"]], PALETTE[["naif"]]))) |>
+  layout(title = "Précision directionnelle (%)",
+         xaxis = list(title = "%"), yaxis = list(title = ""),
+         shapes = list(list(type = "line", x0 = 50, x1 = 50, y0 = -0.5,
+                            y1 = nrow(classement) - 1.5,
+                            line = list(dash = "dash", color = PALETTE[["prevu"]]))))
+```
+
+## Test de Diebold-Mariano
+
+```{r diebold-mariano}
+dm_contre_naif <- function(prevision, nom) {
+  e_naif <- y_test - y_prev
+  e_mod  <- y_test - prevision
+  ok <- is.finite(e_mod)
+  dm <- forecast::dm.test(e_naif[ok], e_mod[ok], h = 1, power = 2)
+  tibble(Modele = nom, Statistique = dm$statistic, `p-value` = dm$p.value,
+         Conclusion = ifelse(dm$p.value < 0.05,
+                             ifelse(dm$statistic > 0, "Bat le modèle naïf", "Pire que le naïf"),
+                             "Pas de différence significative"))
+}
+
+dm <- bind_rows(
+  dm_contre_naif(prev_arma, "ARMA (1 pas)"),
+  dm_contre_naif(prev_armax, "ARMAX"),
+  dm_contre_naif(ridge_out[[2]]$prevision, "Ridge macro + marché"),
+  dm_contre_naif(prev_xgb, "Gradient boosting")
+)
+
+tbl_static(dm, "Tests de Diebold-Mariano contre la marche aléatoire", digits = 4)
+```
+
+## Prévisions contre réalisations
+
+```{r graph-previsions}
+comp <- tibble(
+  Date = test$Date, Reel = y_test, Naif = y_prev,
+  `Ridge macro + marché` = ridge_out[[2]]$prevision,
+  ARMA = prev_arma
+)
+
+plot_ly(comp, x = ~Date) |>
+  add_lines(y = ~Reel, name = "Réel",
+            line = list(color = PALETTE[["reel"]], width = 2)) |>
+  add_lines(y = ~`Ridge macro + marché`, name = "Ridge macro + marché",
+            line = list(color = PALETTE[["prevu"]], width = 1, dash = "dot")) |>
+  add_lines(y = ~ARMA, name = "ARMA",
+            line = list(color = PALETTE[["alt"]], width = 1, dash = "dash")) |>
+  layout(title = "Période de test — réalisations et prévisions à un pas",
+         xaxis = list(title = "", rangeslider = list(visible = TRUE)),
+         yaxis = list(title = "Points"), hovermode = "x unified")
+```
+
+---
+
+# Volatilité : le seul gain net
+
+Le modèle de niveau échoue à battre la marche aléatoire. Le modèle de volatilité,
+lui, apporte un gain mesurable, évalué par la perte QLIKE contre le carré du
+rendement comme proxy de variance réalisée.
+
+```{r qlike}
+r_test <- test$ret * 100
+proxy <- r_test^2
+sigma_test <- sigma_cond[idx_test]
+
+ewma <- numeric(nrow(donnees))
+ewma[1] <- var(donnees$ret[1:50] * 100)
+for (i in 2:nrow(donnees)) ewma[i] <- 0.94 * ewma[i - 1] + 0.06 * (donnees$ret[i - 1] * 100)^2
+
+qlike <- function(prev_var, nom) {
+  ok <- is.finite(prev_var) & is.finite(proxy) & prev_var > 0 & proxy > 0
+  tibble(Modele = nom,
+         QLIKE = mean(proxy[ok] / prev_var[ok] - log(proxy[ok] / prev_var[ok]) - 1),
+         `Corrélation avec |rendement|` = cor(sqrt(prev_var[ok]), abs(r_test)[ok]))
+}
+
+vol_comp <- bind_rows(
+  qlike(sigma_test^2, sprintf("%s — %s", meilleur$Modele, meilleur$Loi)),
+  qlike(ewma[idx_test], "EWMA (λ = 0,94)"),
+  qlike(rep(var(r_train * 100), length(proxy)), "Volatilité constante")
+) |> arrange(QLIKE)
+
+tbl_static(vol_comp, "Qualité de la prévision de volatilité sur la période de test")
+
+cat(sprintf("\nGain du modèle GARCH sur la volatilité constante : %.1f %%\n",
+            100 * (1 - vol_comp$QLIKE[1] / max(vol_comp$QLIKE))))
+```
+
+```{r graph-volatilite-test}
+vol_test <- tibble(Date = test$Date,
+                   `Volatilité prévue` = sigma_test,
+                   `|rendement| réalisé` = abs(r_test))
+
+plot_ly(vol_test, x = ~Date) |>
+  add_bars(y = ~`|rendement| réalisé`, name = "|rendement| réalisé",
+           marker = list(color = "lightgrey")) |>
+  add_lines(y = ~`Volatilité prévue`, name = "Volatilité conditionnelle prévue",
+            line = list(color = PALETTE[["prevu"]], width = 2)) |>
+  layout(title = "Période de test — volatilité prévue et volatilité réalisée",
+         xaxis = list(title = ""), yaxis = list(title = "%"),
+         hovermode = "x unified")
+```
+
+---
+
+# Sélection de variables
+
+La sélection se fait sur une **fenêtre de validation** découpée à l'intérieur de
+l'entraînement, afin que le choix des variables ne touche jamais à la période de
+test.
+
+```{r selection}
+FIT_END <- as.Date("2022-12-31")
+VAL <- donnees |> filter(Date > FIT_END, Date <= TRAIN_END)
+FIT <- donnees |> filter(Date <= FIT_END)
+
+score_validation <- function(cols) {
+  Xf <- as.matrix(FIT[, cols, drop = FALSE])
+  mu <- colMeans(Xf); sdv <- apply(Xf, 2, sd); sdv[sdv == 0] <- 1
+  cv <- glmnet::cv.glmnet(scale(Xf, mu, sdv), FIT$ret, alpha = 0, nfolds = 5)
+  Xv <- scale(as.matrix(VAL[, cols, drop = FALSE]), mu, sdv)
+  p  <- as.numeric(predict(cv, newx = Xv, s = "lambda.min"))
+  prec <- donnees$Close[match(VAL$Date, donnees$Date) - 1]
+  prev <- prec * exp(p)
+  sqrt(mean((VAL$Close - prev)^2)) / sqrt(mean((VAL$Close - prec)^2))
+}
+
+solo <- tibble(Variable = PRED,
+               Bloc = dplyr::case_when(PRED %in% MAC ~ "macro",
+                                       PRED %in% MKT ~ "marche",
+                                       TRUE ~ "technique"),
+               TheilU_validation = sapply(PRED, score_validation)) |>
+  arrange(TheilU_validation)
+
+tbl(solo, "Chaque variable prise isolément, évaluée sur la validation", pageLength = 15)
+```
+
+```{r graph-selection}
+plot_ly(solo, x = ~TheilU_validation, y = ~reorder(Variable, -TheilU_validation),
+        color = ~Bloc, type = "bar", orientation = "h",
+        colors = c(macro = PALETTE[["accent"]], marche = PALETTE[["prevu"]],
+                   technique = PALETTE[["naif"]])) |>
+  layout(title = "Theil U de chaque variable seule — les moyennes mobiles ferment la marche",
+         xaxis = list(title = "Theil U (validation)"), yaxis = list(title = ""),
+         height = 800)
+```
+
+```{r selection-blocs}
+blocs <- list(
+  `Toutes (35)`            = PRED,
+  `Macro + marche`         = c(MAC, MKT),
+  `Macro seule`            = MAC,
+  `Marche seul`            = MKT,
+  `Technique seule`        = TEC,
+  `Sans moyennes mobiles`  = setdiff(PRED, grep("^(SMA|WMA)", PRED, value = TRUE))
+)
+
+comp_blocs <- purrr::imap_dfr(blocs, function(cols, nom) {
+  r <- ajuster_ridge(cols, "rendement", nom)$resultat
+  r |> mutate(`Nb variables` = length(cols), .after = Modele)
+}) |> arrange(TheilU)
+
+tbl_static(comp_blocs |> select(-Protocole), "Comparaison des blocs sur la période de test")
+```
+
+---
+
+# Conclusion
+
+```{r synthese}
+meilleur_honnete <- classement |> filter(Modele != "Marche aléatoire") |> slice_min(TheilU, n = 1)
+meilleur_direction <- classement |> filter(Modele != "Marche aléatoire") |> slice_max(DirAcc, n = 1)
+
+cat(sprintf(
+"Meilleur modèle au RMSE        : %s (Theil U = %.4f)
+Meilleur modèle en direction   : %s (%.1f %%)
+Gain GARCH sur la volatilité   : %.1f %%
+Modèles battant le naïf (U<1)  : %d sur %d
+",
+  meilleur_honnete$Modele, meilleur_honnete$TheilU,
+  meilleur_direction$Modele, meilleur_direction$DirAcc,
+  100 * (1 - vol_comp$QLIKE[1] / max(vol_comp$QLIKE)),
+  sum(classement$TheilU < 1, na.rm = TRUE) - 1, nrow(classement) - 1))
+```
+
+Trois enseignements se dégagent de ces analyses.
+
+**Sur le niveau du prix, aucun modèle ne bat significativement la marche
+aléatoire.** Les tests de Diebold-Mariano ne rejettent jamais l'égalité des
+précisions. Ce résultat est conforme à la forme faible de l'hypothèse d'efficience
+des marchés et doit être présenté comme tel, non comme un échec.
+
+**Le choix des covariables pèse plus que celui de l'algorithme.** Le GBP/USD et le
+Brent, deux variables interprétables économiquement pour un indice dont les
+composantes réalisent l'essentiel de leur chiffre d'affaires en devises étrangères
+et dont la pondération énergétique est élevée, suffisent à atteindre la meilleure
+précision directionnelle. Les indicateurs techniques, et singulièrement les
+moyennes mobiles, dégradent les performances.
+
+**La volatilité est le seul terrain où la modélisation gagne nettement.** Le GARCH
+à seuil et loi asymétrique améliore substantiellement la prévision de variance par
+rapport à une volatilité constante, avec des diagnostics de résidus validés. C'est
+de ce côté qu'un prolongement du projet serait le plus productif : calcul de la
+Value at Risk et backtests de Kupiec et de Christoffersen.
+
+```{r session-info}
+sessionInfo()
+```

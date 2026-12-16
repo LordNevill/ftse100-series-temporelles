@@ -1,0 +1,337 @@
+---
+title: "EGARCH et FIGARCH"
+subtitle: "Séries temporelles avancées – Projet FTSE 100"
+author: ""
+date: today
+lang: fr
+format:
+  html:
+    toc: true
+    number-sections: false
+    code-fold: false
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+```{r}
+#| label: setup
+#| include: false
+library(readr)
+library(dplyr)
+library(timeDate)  # jours fériés de la place de Londres
+library(tseries)   # tests de stationnarité (ADF, KPSS)
+library(rugarch)   # modèles GARCH
+library(fracdiff)  # mémoire longue (FARIMA)
+
+# Données produites par pretraitement.qmd
+dossier <- Find(dir.exists, c("code/données", "projet/code/données", "données"))
+donnees <- read_csv(file.path(dossier, "ftse100_pretraite.csv"), show_col_types = FALSE)
+
+ftse <- donnees |>
+  select(Date, Close) |>
+  mutate(
+    Log_Prix      = log(Close),
+    Rendement     = (Close - lag(Close)) / lag(Close),
+    Log_Rendement = 100 * (Log_Prix - lag(Log_Prix))
+  )
+
+# Découpe apprentissage et test
+h_test <- 250
+n      <- nrow(ftse)
+train  <- 1:(n - h_test)        # positions des lignes d'apprentissage
+test   <- (n - h_test + 1):n    # positions des 250 dernières lignes
+appr   <- ftse[train, ]         # échantillon d'apprentissage
+
+# Repris de garch.qmd : GARCH(1,1) à loi de Student asymétrique
+r     <- as.numeric(na.omit(appr$Log_Rendement))  # apprentissage, sans la première valeur manquante
+r_pct <- r                                        # log-rendements (déjà en %)
+
+spec_11s <- ugarchspec(
+  variance.model     = list(model = "sGARCH", garchOrder = c(1, 1)),
+  mean.model         = list(armaOrder = c(0, 0), include.mean = FALSE),
+  distribution.model = "sstd"
+)
+fit_11s <- ugarchfit(spec_11s, data = r_pct, solver = "hybrid")
+
+# Prévisions de tous les modèles (une colonne par modèle) : importées ici, complétées en fin de fichier
+fichier_prev <- file.path(dossier, "previsions.csv")   # créé par exploration.qmd
+stopifnot("previsions.csv est introuvable : rendre d'abord exploration.qmd" = file.exists(fichier_prev))
+previsions <- read_csv(fichier_prev, show_col_types = FALSE)
+stopifnot(identical(previsions$Date, ftse$Date[test]))
+```
+
+### EGARCH(1,1)
+
+L'effet de levier désigne l'observation selon laquelle les chocs négatifs augmentent davantage la volatilité future qu'un choc positif de même ampleur. Le GARCH ne prend pas en compte l'effet de levier, alors que l'EGARCH le modélise. Dans le GARCH, la variance de demain dépend de $r_t^2$, le carré de la taille du choc, qui efface le signe : −2 % et +2 % ont le même effet. Dans l'EGARCH, la volatilité de demain dépend du signe du choc d'aujourd'hui, pas seulement de sa taille.
+
+**L'idée.** Modéliser le logarithme de la variance, qui reste ainsi positive sans contrainte de signe sur les coefficients, avec un effet différent selon le signe du choc :
+
+$$
+\log \sigma_t^2 = \omega + \theta \eta_{t-1} + \gamma \left( |\eta_{t-1}| - E|\eta_{t-1}| \right) + \beta \log \sigma_{t-1}^2
+$$
+
+L'effet de levier correspond à $\theta < 0$.
+
+#### Estimation
+
+**Pourquoi ?** Le test de biais de signe rejetait l'absence d'asymétrie pour le GARCH(1,1). Nous estimons l'EGARCH(1,1) avec la même loi, la loi de Student asymétrique retenue plus haut, pour isoler l'effet du signe des chocs.
+
+**Rappel.** Dans le code (`rugarch`), `alpha1` est le coefficient $\theta$ du **signe** et `gamma1` le coefficient $\gamma$ de la **taille**. Comme le modèle porte sur $\log \sigma_t^2$, $\omega$ peut être négatif sans problème.
+
+```{r}
+spec_e <- ugarchspec(
+  variance.model     = list(model = "eGARCH", garchOrder = c(1, 1)),
+  mean.model         = list(armaOrder = c(0, 0), include.mean = FALSE),
+  distribution.model = "sstd"
+)
+fit_e <- ugarchfit(spec_e, data = r_pct, solver = "hybrid")
+
+convergence(fit_e)                        # 0 : l'optimisation a convergé
+round(fit_e@fit$robust.matcoef, 4)        # alpha1 : signe (theta) ; gamma1 : taille
+persistence(fit_e)                        # beta
+
+# Comparaison avec le GARCH(1,1), même loi : critères par observation, à minimiser
+round(cbind(`GARCH(1,1)`  = infocriteria(fit_11s)[c("Akaike", "Bayes"), 1],
+            `EGARCH(1,1)` = infocriteria(fit_e)[c("Akaike", "Bayes"), 1]), 4)
+```
+
+**Résultats** (apprentissage) :
+
+- Tous les paramètres sont significatifs. $\hat\theta = -0{,}165$ est **négatif** : c'est l'effet de levier, une baisse augmente davantage la volatilité qu'une hausse. $\hat\gamma = 0{,}152$ mesure l'effet de la taille du choc et $\hat\beta = 0{,}963$ la mémoire de la volatilité.
+- Les critères sont **nettement meilleurs** que ceux du GARCH(1,1) (AIC de 2,4048 contre 2,4456 ; BIC de 2,4142 contre 2,4535).
+
+#### Impact d'un choc sur la volatilité du lendemain
+
+Pour comparer les deux modèles, nous fixons la volatilité de la veille à 0,8 % et nous regardons la volatilité prévue pour demain selon le choc d'aujourd'hui.
+
+```{r}
+#| fig-width: 8
+#| fig-height: 4.5
+par(oma = c(1.5, 0, 0, 0))  # place pour la source
+co_e <- coef(fit_e)
+co_g <- coef(fit_11s)
+
+# E|eta| sous la loi estimée
+Eabs <- integrate(function(z) abs(z) * ddist("sstd", z, mu = 0, sigma = 1,
+                                             skew = co_e["skew"], shape = co_e["shape"]),
+                  -Inf, Inf)$value
+
+sig0 <- 0.8   # volatilité de la veille (%), la même pour les deux modèles
+
+# Volatilité de demain (%) après un choc eps (%)
+impact_e <- function(eps) unname(sqrt(exp(co_e["omega"] + co_e["alpha1"] * (eps / sig0) +
+                         co_e["gamma1"] * (abs(eps / sig0) - Eabs) +
+                         co_e["beta1"] * log(sig0^2))))
+impact_g <- function(eps) unname(sqrt(co_g["omega"] + co_g["alpha1"] * eps^2 +
+                                       co_g["beta1"] * sig0^2))
+
+chocs <- c(-3, -2, -1, 0, 1, 2, 3)   # en écarts-types de la veille
+data.frame(
+  `Choc (écarts-types)` = chocs,
+  `Choc (%)`            = chocs * sig0,
+  `GARCH(1,1)`          = round(impact_g(chocs * sig0), 3),
+  `EGARCH(1,1)`         = round(impact_e(chocs * sig0), 3),
+  check.names = FALSE
+)
+
+eps <- seq(-3, 3, length.out = 200) * sig0
+plot(eps, impact_e(eps), type = "l", col = "red", lwd = 2,
+     ylim = range(impact_e(eps), impact_g(eps)),
+     main = "Volatilité prévue pour demain selon le choc d'aujourd'hui",
+     xlab = "Choc d'aujourd'hui (%)", ylab = "Volatilité de demain (%)")
+lines(eps, impact_g(eps), col = "blue", lty = 2, lwd = 2)
+abline(v = 0, col = "grey60", lty = 3)
+legend("top", legend = c("EGARCH(1,1)", "GARCH(1,1)"),
+       col = c("red", "blue"), lty = c(1, 2), lwd = 2, bty = "n")
+mtext("Source : Données FTSE 100, Yahoo Finance", side = 1, outer = TRUE, line = 0, adj = 1, cex = 0.8, col = "grey40")
+```
+
+**Lecture.** Avec le GARCH, la courbe est **symétrique** : −1,6 % et +1,6 % donnent la même volatilité, 0,96 %. Avec l'EGARCH, une baisse de 1,6 % la porte à **1,04 %**, alors qu'une hausse de même taille la ramène à **0,75 %**, soit environ 39 % de moins.
+
+#### Validation
+
+Mêmes contrôles que pour le GARCH(1,1) : les résidus standardisés $\hat z_t$ et $\hat z_t^2$ sont-ils sans autocorrélation, la loi estimée convient-elle, et, nouveauté, **l'asymétrie est-elle maintenant captée** ? Pour $\hat z_t^2$, nous retirons $p + q = 2$ degrés de liberté, comme pour le GARCH(1,1).
+
+```{r}
+z_e <- as.numeric(residuals(fit_e, standardize = TRUE))
+
+retards <- c(5, 10, 20, 30)
+
+data.frame(
+  h    = retards,
+  z_p  = sapply(retards, function(h)
+    Box.test(z_e, lag = h, type = "Box-Pierce")$p.value),
+  z2_p = sapply(retards, function(h)
+    Box.test(z_e^2, lag = h, type = "Box-Pierce", fitdf = 2)$p.value)
+)
+
+# Adéquation de la loi (H0 : la loi estimée convient)
+setNames(signif(gof(fit_e, c(20, 40))[, 3], 2), c("20 classes", "40 classes"))
+```
+
+```{r}
+signbias(fit_e)   # H0 : pas d'asymétrie non captée par le modèle
+
+# Même test pour le GARCH(1,1) de même loi : p-value du test conjoint
+c(`GARCH(1,1)`  = signbias(fit_11s)["Joint Effect", "prob"],
+  `EGARCH(1,1)` = signbias(fit_e)["Joint Effect", "prob"])
+
+nyblom(fit_e)     # stabilité des paramètres : statistique < valeur critique
+```
+
+**Résultats :**
+
+- **Résidus** : aucune autocorrélation de $\hat z_t$ ni de $\hat z_t^2$ (p-values d'au moins 0,31 et 0,35).
+- **Loi** : la loi de Student asymétrique n'est pas rejetée (p-values de 0,58 et 0,88).
+- **Asymétrie** : le test de biais de signe **ne rejette plus** (p-value conjointe de 0,14, contre moins de 0,001 pour le GARCH(1,1)) : l'effet de levier est bien capté.
+- **Stabilité** : c'est le point faible. La statistique conjointe de Nyblom (1,93) dépasse la valeur critique à 5 % (1,68) mais pas celle à 1 % (2,12). Le **paramètre de forme** de la loi dépasse même sa valeur critique à 1 % (1,09 contre 0,75) : l'épaisseur des queues n'est pas constante dans le temps.
+
+#### Prévision sur le test
+
+Les paramètres restent ceux estimés sur l'apprentissage ; chaque jour du test, la volatilité est prévue à partir des rendements jusqu'à la veille. Nous comparons l'EGARCH au GARCH(1,1) de même loi, avec la variance sur 20 jours comme référence.
+
+```{r}
+#| fig-width: 12
+#| fig-height: 4.5
+par(oma = c(1.5, 0, 0, 0))  # place pour la source
+# Repris de garch.qmd et md_ref.qmd
+rdt    <- ftse$Log_Rendement         # log-rendements en %, alignés sur les lignes de ftse
+r_test <- rdt[test]
+dates  <- ftse$Date[test]
+var_20 <- sapply(test, function(t) mean(rdt[(t - 20):(t - 1)]^2))   # référence
+
+# Volatilité prévue à un jour, paramètres figés, appliqués à toute la série
+prevoir_vol <- function(spec, ajuste) {
+  spec_fixe <- spec
+  setfixed(spec_fixe) <- as.list(coef(ajuste))
+  filtre <- ugarchfilter(spec_fixe, data = as.numeric(na.omit(rdt)),
+                         n.old = length(train) - 1)   # taille de l'apprentissage
+  as.numeric(sigma(filtre))[test - 1]   # test - 1 : la série des rendements débute à la 2e séance
+}
+vol_s <- prevoir_vol(spec_11s, fit_11s)   # GARCH(1,1), Student asymétrique
+vol_e <- prevoir_vol(spec_e,   fit_e)     # EGARCH(1,1), Student asymétrique
+
+# Quantiles de la loi estimée de chaque modèle, appliqués à la volatilité prévue
+quantile_loi <- function(ajuste, p) qdist("sstd", p = p, mu = 0, sigma = 1,
+                                           skew = coef(ajuste)["skew"],
+                                           shape = coef(ajuste)["shape"])
+bas_s  <- quantile_loi(fit_11s, 0.025) * vol_s
+haut_s <- quantile_loi(fit_11s, 0.975) * vol_s
+bas_e  <- quantile_loi(fit_e, 0.025) * vol_e
+haut_e <- quantile_loi(fit_e, 0.975) * vol_e
+
+par(mfrow = c(1, 2), mar = c(4, 4, 3, 1))
+
+# Gauche : volatilité prévue contre ampleur observée
+plot(dates, abs(r_test), type = "h", col = "grey60",
+     main = "Volatilité prévue", xlab = "", ylab = "%")
+lines(dates, vol_s, col = "darkgreen", lty = 2, lwd = 2)
+lines(dates, vol_e, col = "red", lwd = 2)
+legend("topright", legend = c("Observé |r|", "GARCH(1,1)", "EGARCH(1,1)"),
+       col = c("grey60", "darkgreen", "red"), lty = c(1, 2, 1), lwd = c(1, 2, 2),
+       bty = "n", cex = 0.85)
+
+# Droite : rendements et intervalles de prévision à 95 %
+plot(dates, r_test, type = "l", col = "grey60",
+     ylim = range(r_test, bas_s, haut_s, bas_e, haut_e) - c(1.4, 0),
+     main = "Rendements et intervalles à 95 %", xlab = "", ylab = "%")
+lines(dates, bas_s,  col = "darkgreen", lty = 2, lwd = 2)
+lines(dates, haut_s, col = "darkgreen", lty = 2, lwd = 2)
+lines(dates, bas_e,  col = "red", lwd = 2)
+lines(dates, haut_e, col = "red", lwd = 2)
+legend("bottomleft", legend = c("Observé", "GARCH(1,1)", "EGARCH(1,1)"),
+       col = c("grey60", "darkgreen", "red"), lty = c(1, 2, 1), lwd = c(1, 2, 2),
+       bty = "n", cex = 0.85)
+
+mtext("Source : Données FTSE 100, Yahoo Finance", side = 1, outer = TRUE, line = 0, adj = 1, cex = 0.8, col = "grey40")
+par(mfrow = c(1, 1))
+```
+
+```{r}
+qlike <- function(s2) log(s2) + r_test^2 / s2
+
+modeles <- c("Variance 20 jours", "GARCH(1,1) Student asym.", "EGARCH(1,1) Student asym.")
+vars    <- list(var_20, vol_s^2, vol_e^2)
+bas     <- list(-1.96 * sqrt(var_20), bas_s, bas_e)
+haut    <- list( 1.96 * sqrt(var_20), haut_s, haut_e)
+bas01   <- list(qnorm(0.01) * sqrt(var_20), quantile_loi(fit_11s, 0.01) * vol_s,
+                quantile_loi(fit_e, 0.01) * vol_e)
+
+fmt_p <- function(p) ifelse(p < 0.001, "< 0.001", sprintf("%.3f", p))
+
+comparaison <- rbind(
+  "QLIKE (période de test)" = sprintf("%.4f", sapply(vars, function(v) mean(qlike(v)))),
+  "MSE (période de test)"   = sprintf("%.4f", sapply(vars, function(v) mean((r_test^2 - v)^2))),
+  "Jours dans l'intervalle à 95 %" =
+    sprintf("%.1f %%", sapply(1:3, function(i) 100 * mean(r_test >= bas[[i]] & r_test <= haut[[i]]))),
+  "Jours sous le quantile à 1 % (2,5 attendus)" =
+    sapply(1:3, function(i) sum(r_test < bas01[[i]])),
+  "Diebold-Mariano contre la variance sur 20 jours (p-value)" =
+    c("—", fmt_p(sapply(vars[-1], function(v) t.test(qlike(v) - qlike(var_20))$p.value))),
+  "Diebold-Mariano contre le GARCH(1,1) (p-value)" =
+    c("—", "—", fmt_p(t.test(qlike(vars[[3]]) - qlike(vars[[2]]))$p.value))
+)
+colnames(comparaison) <- modeles
+knitr::kable(comparaison, align = "r")
+
+# Les deux volatilités prévues diffèrent davantage que pour les GARCH symétriques
+cor(vol_e, vol_s)
+
+# Jours où elles diffèrent le plus
+k <- order(abs(vol_e - vol_s), decreasing = TRUE)[1:4]
+data.frame(
+  Date                          = dates[k],
+  `Rendement de la veille (%)`  = round(rdt[test - 1][k], 2),
+  `GARCH(1,1)`                  = round(vol_s[k], 3),
+  `EGARCH(1,1)`                 = round(vol_e[k], 3),
+  check.names = FALSE
+)
+```
+
+**Résultats :**
+
+- **La volatilité prévue diffère davantage de celle du GARCH(1,1)** que pour deux GARCH symétriques (corrélation de 0,84, contre 0,997) : l'EGARCH réagit au signe. Le 9 avril 2026, au lendemain d'une hausse de 2,48 %, il prévoit 0,96 % contre 1,38 % pour le GARCH(1,1) ; le 23 mars, au lendemain d'une baisse de 1,45 %, il prévoit 1,59 % contre 1,27 %.
+- **Il ne prévoit pas mieux sur le test** : QLIKE de 0,3866 contre 0,3773 pour le GARCH(1,1), MSE un peu meilleur (0,9851 contre 0,9926), 93,2 % des jours dans l'intervalle à 95 % contre 94,0 %. Aucune différence n'est significative (p-values de 0,81 contre le GARCH(1,1) et de 0,40 contre la variance sur 20 jours).
+- **Une explication possible** : la période de test est plus calme que l'apprentissage (volatilité de 0,76 % contre 0,98 %), ce qui laisse peu d'occasions à l'effet de levier de jouer.
+
+#### Conclusion
+
+**Ce que l'EGARCH apporte.** Il capte l'**effet de levier** : $\hat\theta = -0{,}165$, et une baisse de 1,6 % porte la volatilité de demain à 1,04 %, contre 0,75 % après une hausse de même taille. Le test de biais de signe ne rejette plus (p-value de 0,14, contre moins de 0,001 pour le GARCH(1,1)), et l'AIC passe de 2,4456 à 2,4048.
+
+**Limites.**
+
+- **Pas de gain de prévision** : sur ces 250 jours, l'EGARCH ne fait pas mieux que le GARCH(1,1) (p-value de Diebold-Mariano de 0,81). Le gain d'ajustement sur l'apprentissage ne se retrouve pas sur le test.
+- **Stabilité des paramètres** : le test de Nyblom est moins bon que pour le GARCH(1,1), surtout pour le paramètre de forme de la loi.
+- **Les chocs ne sont pas anticipés** : comme pour les autres modèles, la volatilité réagit après l'événement.
+
+**En résumé**, l'EGARCH décrit mieux la volatilité du passé en tenant compte du signe des chocs, mais il ne prévoit pas significativement mieux que le GARCH(1,1) sur la période de test.
+
+### FIGARCH
+
+**L'idée.** Autoriser une **mémoire longue** dans la volatilité, suggérée par la décroissance lente de l'ACF des carrés, grâce à un ordre de différenciation fractionnaire $0 < d < 1$. Pour un FIGARCH(1, $d$, 1) :
+
+$$
+(1 - \phi L)(1 - L)^d \, r_t^2 = \omega + (1 - \beta L) \, \nu_t
+\qquad
+\nu_t = r_t^2 - \sigma_t^2
+$$
+
+NE PAS FAIRE.
+
+## Export des prévisions
+
+Le fichier `données/previsions.csv` (créé dans `exploration.qmd`) a été importé au début de ce fichier. Le fichier est relu juste avant d'être modifié ; la colonne de ce modèle y est ajoutée, ou remplacée si elle existe déjà, puis le fichier est réexporté. `comparaison.qmd` relit ce fichier.
+
+```{r}
+# Volatilité prévue (écart-type en %)
+
+# Relecture juste avant la modification : seules les colonnes de ce modèle changent,
+# même si l'objet `previsions` en mémoire date d'une exécution précédente
+previsions <- read_csv(fichier_prev, show_col_types = FALSE)
+
+previsions[["EGARCH(1,1)"]] <- vol_e
+
+write_csv(previsions, fichier_prev)
+```

@@ -1,0 +1,360 @@
+---
+title: "ARMAX"
+subtitle: "Séries temporelles avancées – Projet FTSE 100"
+author: ""
+date: today
+lang: fr
+format:
+  html:
+    toc: true
+    number-sections: false
+    code-fold: false
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+```{r}
+#| label: setup
+#| include: false
+library(readr)
+library(dplyr)
+library(tseries)   # tests de stationnarité (ADF, KPSS)
+library(car)       # facteurs d'inflation de la variance (VIF)
+library(FinTS)     # test ARCH-LM
+
+# Données produites par pretraitement.qmd et variables.qmd
+dossier <- Find(dir.exists, c("code/données", "projet/code/données", "données"))
+donnees <- read_csv(file.path(dossier, "ftse100_pretraite.csv"), show_col_types = FALSE)
+auxiliaires <- read_csv(file.path(dossier, "ftse100_variables.csv"), show_col_types = FALSE)
+
+ftse <- donnees |>
+  select(Date, Close) |>
+  mutate(Log_Rendement = 100 * (log(Close) - lag(log(Close))))
+
+# Découpe apprentissage et test
+h_test <- 250
+n      <- nrow(ftse)
+train  <- 1:(n - h_test)        # positions des lignes d'apprentissage
+test   <- (n - h_test + 1):n    # positions des 250 dernières lignes
+
+# Repris de md_ref.qmd : erreurs de prévision du prix et marche aléatoire
+erreurs <- function(reel, prevu) {
+  e <- reel - prevu
+  c(MAE  = mean(abs(e)),
+    MSE  = mean(e^2),
+    RMSE = sqrt(mean(e^2)),
+    MAPE = 100 * mean(abs(e) / reel))  # en %
+}
+
+prev_ma <- ftse$Close[test - 1]        # cours de la veille
+perf_ma <- erreurs(ftse$Close[test], prev_ma)
+
+# Repris de farima.qmd : test portmanteau robuste (bruit blanc faible)
+q_robuste <- function(x, h) {
+  x <- x - mean(x)
+  n <- length(x)
+  rho <- tau <- numeric(h)
+  for (k in 1:h) {
+    a <- x[(k + 1):n]
+    b <- x[1:(n - k)]
+    rho[k] <- sum(a * b) / sum(x^2)
+    tau[k] <- mean(a^2 * b^2) / mean(x^2)^2
+  }
+  Q <- n * sum(rho^2 / tau)
+  1 - pchisq(Q, df = h)
+}
+
+# Prévisions de tous les modèles (une colonne par modèle) : importées ici, complétées en fin de fichier
+fichier_prev <- file.path(dossier, "previsions.csv")   # créé par exploration.qmd
+stopifnot("previsions.csv est introuvable : rendre d'abord exploration.qmd" = file.exists(fichier_prev))
+previsions <- read_csv(fichier_prev, show_col_types = FALSE)
+stopifnot(identical(previsions$Date, ftse$Date[test]))
+```
+
+# Définition
+
+Le modèle **ARMAX**($p$, $q$) est un ARMA auquel on ajoute des **variables explicatives exogènes** $x_{t-1}$ (les 11 variables auxiliaires de la séance précédente) :
+
+$$r_t = c + \sum_{i=1}^{p}\varphi_i\, r_{t-i} + \sum_{j=1}^{q}\theta_j\, \varepsilon_{t-j} + \beta' x_{t-1} + \varepsilon_t .$$
+
+- la partie **ARMA** capte la dynamique propre du rendement (ses valeurs et ses chocs passés) ;
+- le terme $\beta' x_{t-1}$ capte l'information venue de l'extérieur ;
+- $\varepsilon_t$ est un bruit blanc.
+
+L'estimation se fait par maximum de vraisemblance. Contrairement au Ridge, les coefficients ne sont **pas pénalisés** : on peut les tester (significativité, test conjoint), mais les variables corrélées entre elles posent problème.
+
+# Hypothèses
+
+| Hypothèse | Pourquoi | Comment la vérifier |
+|--------------------|--------------------------|--------------------------|
+| **Stationnarité** du rendement et des variables | condition de l'ARMA | ADF et KPSS |
+| **Variables exogènes connues avant la cible** | pas de fuite d'information | variables de $t-1$ pour la cible $t$ (par construction) |
+| **Pas de multicolinéarité** | sinon les coefficients sont instables et leurs écarts-types gonflés | facteur d'inflation de la variance (VIF) ; on retire les variables dont le VIF dépasse 5 |
+| **Racines du polynôme AR et MA hors du cercle unité** | stationnarité et inversibilité | modules des racines |
+| **Résidus : bruit blanc** | sinon il reste de l'information exploitable | Ljung-Box (classique) et test robuste |
+| **Pas d'hétéroscédasticité conditionnelle** | sinon les écarts-types des coefficients sont sous-estimés | test ARCH-LM |
+
+# Estimation
+
+## Jeu de données
+
+Pour la cible $r_t$, les variables sont celles de $t-1$, **centrées et réduites avec la moyenne et l'écart-type de l'apprentissage** (comme pour le Ridge, ce qui rend les coefficients comparables). L'apprentissage va de la séance 252 (première cible dont les variables de la veille sont complètes) à la séance 4018.
+
+```{r}
+variables <- setdiff(names(auxiliaires), "Date")
+
+X  <- as.matrix(auxiliaires[variables])
+Xl <- rbind(NA, X[-n, ])         # variables de la séance précédente
+y  <- ftse$Log_Rendement         # cible
+
+app <- train[train >= 252]
+
+moyennes <- colMeans(Xl[app, ])
+ecarts   <- apply(Xl[app, ], 2, sd)
+Xs <- sweep(sweep(Xl, 2, moyennes), 2, ecarts, "/")
+
+c(apprentissage = length(app), test = length(test), manquants_test = sum(is.na(Xs[test, ])))
+```
+
+## Stationnarité
+
+```{r}
+series <- data.frame(Xs[app, ], r_ftse = y[app])
+
+stationnarite <- t(sapply(series, function(x) {
+  c(ADF_p  = suppressWarnings(adf.test(x)$p.value),
+    KPSS_p = suppressWarnings(kpss.test(x, null = "Level")$p.value))
+}))
+
+knitr::kable(data.frame(Variable = rownames(stationnarite), round(stationnarite, 3),
+                        Conclusion = ifelse(stationnarite[, "ADF_p"] < 0.05 &
+                                            stationnarite[, "KPSS_p"] > 0.05,
+                                            "stationnaire", "à surveiller")),
+             row.names = FALSE)
+```
+
+## Multicolinéarité
+
+On calcule le VIF de chaque variable, puis on retire à chaque étape celle dont le VIF est le plus grand, tant qu'un VIF dépasse 5.
+
+```{r}
+retenues <- variables
+retirees <- data.frame(Variable = character(), VIF = numeric())
+
+repeat {
+  v <- vif(lm(cible ~ ., data = data.frame(cible = y[app], Xs[app, retenues, drop = FALSE])))
+  if (max(v) < 5) break
+  retirees <- rbind(retirees, data.frame(Variable = names(which.max(v)), VIF = max(v)))
+  retenues <- setdiff(retenues, names(which.max(v)))
+}
+
+knitr::kable(retirees, digits = 1, row.names = FALSE, caption = "Variables retirées (VIF au moment du retrait)")
+knitr::kable(data.frame(VIF = round(v, 2)), caption = "Variables retenues")
+```
+
+## Choix de $p$ et $q$
+
+### ACF et PACF
+
+Dans un ARMAX, la partie ARMA modélise ce qui reste après avoir retiré l'effet des variables. Nous regardons donc l'ACF et la PACF des **résidus de la régression** du rendement sur les variables retenues.
+
+```{r}
+#| fig-width: 10
+#| fig-height: 4
+par(oma = c(1.5, 0, 0, 0))  # place pour la source
+reg0 <- lm(y[app] ~ Xs[app, retenues])
+e0   <- residuals(reg0)
+
+1.96 / sqrt(length(e0))  # borne de significativité
+
+par(mfrow = c(1, 2), mar = c(4, 4, 3, 1))
+
+# L'axe vertical est resserré : le retard 0 de l'ACF, égal à 1, sort du cadre
+acf(e0, lag.max = 30, ylim = c(-0.1, 0.1),
+    main = "ACF des résidus de la régression", xlab = "Retard", ylab = "ACF")
+
+pacf(e0, lag.max = 30, ylim = c(-0.1, 0.1),
+     main = "PACF des résidus de la régression", xlab = "Retard", ylab = "PACF")
+
+mtext("Source : Données FTSE 100, Yahoo Finance ; variables explicatives : FRED, AI-GPR, Yahoo Finance", side = 1, outer = TRUE, line = 0, adj = 1, cex = 0.8, col = "grey40")
+par(mfrow = c(1, 1))
+
+# Retards hors des bornes
+borne0 <- 1.96 / sqrt(length(e0))
+list(ACF  = which(abs(acf(e0, lag.max = 30, plot = FALSE)$acf[-1]) > borne0),
+     PACF = which(abs(pacf(e0, lag.max = 30, plot = FALSE)$acf) > borne0))
+```
+
+**Interprétation.** Les quatre premiers retards sont dans les bornes. Les dépassements (retards 5 à 8, 13, 14, 18 et 24 pour l'ACF) sont isolés et faibles (0,061 au plus). Ni l'ACF ni la PACF ne présente de coupure nette : **aucun ordre** $p$ ou $q$ **ne se dégage**, nous passons donc à une grille.
+
+### Grille
+
+On estime tous les ARMAX($p$, $q$) avec $p$ et $q$ de 0 à 3, avec les variables retenues. Pour chacun, on calcule l'AIC, le BIC, et le test robuste de blancheur des résidus aux retards 10, 15 et 20. Nous retenons le **meilleur BIC parmi les modèles dont les résidus passent le test robuste**.
+
+```{r}
+grille  <- expand.grid(p = 0:3, q = 0:3)
+modeles <- list()
+tableau <- data.frame()
+
+for (i in seq_len(nrow(grille))) {
+  p <- grille$p[i]; q <- grille$q[i]
+  fit <- arima(y[app], order = c(p, 0, q), xreg = Xs[app, retenues], method = "ML",
+               optim.control = list(maxit = 1000))
+  modeles[[paste(p, q)]] <- fit
+  r <- residuals(fit)
+  tableau <- rbind(tableau, data.frame(p = p, q = q, AIC = AIC(fit), BIC = BIC(fit),
+                                       R10 = q_robuste(r, 10), R15 = q_robuste(r, 15), R20 = q_robuste(r, 20)))
+}
+
+tableau$blanc <- tableau$R10 > 0.05 & tableau$R15 > 0.05 & tableau$R20 > 0.05
+sum(tableau$blanc)
+
+knitr::kable(head(tableau[order(tableau$BIC), ], 5), digits = c(0, 0, 1, 1, 3, 3, 3, 0),
+             row.names = FALSE, caption = "Cinq meilleurs BIC (R10, R15, R20 : p-values du test robuste)")
+knitr::kable(head(tableau[order(tableau$AIC), ], 3), digits = c(0, 0, 1, 1, 3, 3, 3, 0),
+             row.names = FALSE, caption = "Trois meilleurs AIC")
+
+retenu <- tableau[tableau$blanc, ][which.min(tableau$BIC[tableau$blanc]), ]
+c(p = retenu$p, q = retenu$q)
+```
+
+## Estimation du modèle retenu
+
+```{r}
+armax <- modeles[[paste(retenu$p, retenu$q)]]
+
+coefs <- data.frame(Coefficient = coef(armax),
+                    Ecart_type  = sqrt(diag(armax$var.coef)))
+coefs$z <- coefs$Coefficient / coefs$Ecart_type
+coefs$p <- 2 * pnorm(-abs(coefs$z))
+
+knitr::kable(coefs, digits = c(5, 5, 2, 4))
+```
+
+**Test conjoint** : les variables exogènes apportent-elles quelque chose ? Test du rapport de vraisemblance entre l'ARMAX et le même ARMA sans variable ($H_0$ : tous les $\beta$ sont nuls).
+
+```{r}
+arma <- arima(y[app], order = c(retenu$p, 0, retenu$q), method = "ML")
+
+lr <- 2 * (armax$loglik - arma$loglik)
+c(LR = lr, ddl = length(retenues), p_value = pchisq(lr, length(retenues), lower.tail = FALSE))
+```
+
+## Vérification des hypothèses
+
+**Racines** des polynômes AR et MA (modules, à comparer à 1) :
+
+```{r}
+cf <- coef(armax)
+list(AR = Mod(polyroot(c(1, -cf[grep("^ar", names(cf))]))),
+     MA = Mod(polyroot(c(1, cf[grep("^ma", names(cf))]))))
+```
+
+**Résidus** : Ljung-Box, test robuste, et ARCH-LM sur 10 retards.
+
+```{r}
+residus <- residuals(armax)
+retards <- c(10, 15, 20)
+ordre   <- retenu$p + retenu$q
+
+data.frame(h = retards,
+           Ljung_Box_p = sapply(retards, function(h)
+             Box.test(residus, lag = h, type = "Ljung-Box", fitdf = ordre)$p.value),
+           Robuste_p   = sapply(retards, function(h) q_robuste(residus, h)))
+
+ArchTest(as.numeric(residus), lags = 10)$p.value
+```
+
+Le test ARCH-LM rejette l'homoscédasticité : les écarts-types du tableau des coefficients sont **sous-estimés**. Pour vérifier les $z$ de la partie exogène, nous les recalculons avec des écarts-types robustes à l'hétéroscédasticité (White) sur la régression linéaire des mêmes variables, sans partie ARMA.
+
+```{r}
+reg <- lm(y[app] ~ Xs[app, retenues])
+Xd  <- model.matrix(reg)
+bread <- solve(crossprod(Xd))
+V_rob <- bread %*% crossprod(Xd * residuals(reg)) %*% bread
+
+knitr::kable(data.frame(Variable = c("constante", retenues),
+                        z_classique = coef(reg) / sqrt(diag(vcov(reg))),
+                        z_robuste   = coef(reg) / sqrt(diag(V_rob))),
+             digits = 2, row.names = FALSE)
+```
+
+# Prévision sur le test
+
+Prévisions à un jour : on garde les paramètres estimés sur l'apprentissage et on filtre toute la série. Pour isoler l'apport des variables exogènes, on compare à l'**ARMA du même ordre sans variables**.
+
+```{r}
+lignes <- 252:n                       # séances avec les variables de la veille complètes
+pos    <- test - 251                  # position des séances du test dans cette série
+
+filtrer <- function(modele, xreg = NULL) {
+  f <- if (is.null(xreg)) {
+    arima(y[lignes], order = c(retenu$p, 0, retenu$q), method = "ML",
+          fixed = coef(modele), transform.pars = FALSE)
+  } else {
+    arima(y[lignes], order = c(retenu$p, 0, retenu$q), xreg = xreg, method = "ML",
+          fixed = coef(modele), transform.pars = FALSE)
+  }
+  (y[lignes] - as.numeric(residuals(f)))[pos]
+}
+
+r_prev_armax <- filtrer(armax, Xs[lignes, retenues])
+r_prev_arma  <- filtrer(arma)
+
+prev_armax <- ftse$Close[test - 1] * exp(r_prev_armax / 100)
+prev_arma  <- ftse$Close[test - 1] * exp(r_prev_arma / 100)
+
+knitr::kable(rbind(`Marche aléatoire` = perf_ma,
+                   `ARMA sans variables` = erreurs(ftse$Close[test], prev_arma),
+                   `ARMAX` = erreurs(ftse$Close[test], prev_armax)),
+             digits = 3, caption = "Erreurs de prévision du prix sur le test")
+
+# Erreur sur les rendements
+c(RMSE_marche_aleatoire = sqrt(mean(y[test]^2)),
+  RMSE_arma  = sqrt(mean((y[test] - r_prev_arma)^2)),
+  RMSE_armax = sqrt(mean((y[test] - r_prev_armax)^2)))
+
+# Diebold-Mariano (erreurs sur le prix) : ARMAX contre la marche aléatoire, puis contre l'ARMA
+e_armax <- ftse$Close[test] - prev_armax
+c(contre_marche_aleatoire = forecast::dm.test(e_armax, ftse$Close[test] - prev_ma, h = 1, power = 2)$p.value,
+  contre_arma             = forecast::dm.test(e_armax, ftse$Close[test] - prev_arma, h = 1, power = 2)$p.value)
+```
+
+```{r}
+#| fig-width: 10
+#| fig-height: 7
+par(oma = c(1.5, 0, 0, 0))  # place pour la source
+par(mfrow = c(2, 1), mar = c(3, 4, 3, 1))
+
+zoom <- tail(seq_along(test), 60)
+plot(ftse$Date[test][zoom], ftse$Close[test][zoom], type = "l", lwd = 2,
+     main = "Cours observé et prévu (60 dernières séances du test)", xlab = "", ylab = "Points")
+lines(ftse$Date[test][zoom], prev_armax[zoom], col = "red", lty = 2)
+legend("bottomleft", legend = c("Observé", "ARMAX"), col = c("black", "red"), lty = c(1, 2), bty = "n")
+
+plot(ftse$Date[test], y[test], type = "l", col = "grey50",
+     main = "Log-rendements observés et prévus (période de test)", xlab = "", ylab = "Log-rendement (%)")
+lines(ftse$Date[test], r_prev_armax, col = "red", lwd = 2)
+legend("topleft", legend = c("Observé", "ARMAX"), col = c("grey50", "red"), lty = 1, bty = "n")
+
+mtext("Source : Données FTSE 100, Yahoo Finance ; variables explicatives : FRED, AI-GPR, Yahoo Finance", side = 1, outer = TRUE, line = 0, adj = 1, cex = 0.8, col = "grey40")
+par(mfrow = c(1, 1))
+```
+
+## Export des prévisions
+
+Le fichier `données/previsions.csv` (créé dans `exploration.qmd`) a été importé au début de ce fichier. Le fichier est relu juste avant d'être modifié ; la colonne de ce modèle y est ajoutée, ou remplacée si elle existe déjà, puis le fichier est réexporté. `comparaison.qmd` relit ce fichier.
+
+```{r}
+# Log-rendement prévu
+
+# Relecture juste avant la modification : seules les colonnes de ce modèle changent,
+# même si l'objet `previsions` en mémoire date d'une exécution précédente
+previsions <- read_csv(fichier_prev, show_col_types = FALSE)
+
+previsions[["ARMAX"]] <- r_prev_armax
+
+write_csv(previsions, fichier_prev)
+```

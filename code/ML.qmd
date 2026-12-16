@@ -1,0 +1,524 @@
+---
+title: "Modèles de machine learning"
+subtitle: "Séries temporelles avancées – Projet FTSE 100"
+author: ""
+date: today
+lang: fr
+format:
+  html:
+    toc: true
+    number-sections: false
+    code-fold: false
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+```{r}
+#| label: setup
+#| include: false
+library(readr)
+library(dplyr)
+library(tseries)   # tests de stationnarité (ADF, KPSS)
+library(glmnet)    # Ridge
+library(torch)     # LSTM
+library(lmtest)    # test RESET
+
+# Données produites par pretraitement.qmd et variables.qmd
+dossier <- Find(dir.exists, c("code/données", "projet/code/données", "données"))
+donnees <- read_csv(file.path(dossier, "ftse100_pretraite.csv"), show_col_types = FALSE)
+auxiliaires <- read_csv(file.path(dossier, "ftse100_variables.csv"), show_col_types = FALSE)
+
+ftse <- donnees |>
+  select(Date, Close) |>
+  mutate(Log_Rendement = 100 * (log(Close) - lag(log(Close))))
+
+# Découpe apprentissage et test
+h_test <- 250
+n      <- nrow(ftse)
+train  <- 1:(n - h_test)        # positions des lignes d'apprentissage
+test   <- (n - h_test + 1):n    # positions des 250 dernières lignes
+
+# Repris de md_ref.qmd : erreurs de prévision du prix et marche aléatoire
+erreurs <- function(reel, prevu) {
+  e <- reel - prevu
+  c(MAE  = mean(abs(e)),
+    MSE  = mean(e^2),
+    RMSE = sqrt(mean(e^2)),
+    MAPE = 100 * mean(abs(e) / reel))  # en %
+}
+
+prev_ma <- ftse$Close[test - 1]        # cours de la veille
+perf_ma <- erreurs(ftse$Close[test], prev_ma)
+
+# Repris de farima.qmd : test portmanteau robuste (bruit blanc faible)
+q_robuste <- function(x, h) {
+  x <- x - mean(x)
+  n <- length(x)
+  rho <- tau <- numeric(h)
+  for (k in 1:h) {
+    a <- x[(k + 1):n]
+    b <- x[1:(n - k)]
+    rho[k] <- sum(a * b) / sum(x^2)
+    tau[k] <- mean(a^2 * b^2) / mean(x^2)^2
+  }
+  Q <- n * sum(rho^2 / tau)
+  1 - pchisq(Q, df = h)
+}
+
+# Prévisions de tous les modèles (une colonne par modèle) : importées ici, complétées en fin de fichier
+fichier_prev <- file.path(dossier, "previsions.csv")   # créé par exploration.qmd
+stopifnot("previsions.csv est introuvable : rendre d'abord exploration.qmd" = file.exists(fichier_prev))
+previsions <- read_csv(fichier_prev, show_col_types = FALSE)
+stopifnot(identical(previsions$Date, ftse$Date[test]))
+```
+
+# Protocole commun
+
+- **Cible** : le log-rendement du FTSE $r_t$.
+- **Variables explicatives** : les 11 variables auxiliaires de la séance $t-1$ (voir `données/description_variables.md`).
+- **Apprentissage** : jusqu'au 2025-11-26. **Test** : les 250 dernières séances, comme pour les modèles précédents.
+- **Référence** : la marche aléatoire ($\hat r_t = 0$). Comparaison par RMSE et test de Diebold-Mariano.
+
+```{r}
+variables <- setdiff(names(auxiliaires), "Date")
+
+variables
+dim(auxiliaires)
+```
+
+## Stationnarité des variables
+
+Toutes nos variables sont des rendements, des variations, des écarts standardisés ou des écarts relatifs à une moyenne : elles sont **stationnaires par construction**. Nous le vérifions avec les tests ADF ($H_0$ : racine unitaire) et KPSS ($H_0$ : stationnaire), sur l'apprentissage à partir de la 251e séance (2010-12-29, première ligne complète).
+
+```{r}
+lignes <- train[train >= 251]
+series <- data.frame(auxiliaires[variables], r_ftse = ftse$Log_Rendement)
+
+stationnarite <- t(sapply(series, function(x) {
+  x <- x[lignes]
+  c(ADF_p  = suppressWarnings(adf.test(x)$p.value),
+    KPSS_p = suppressWarnings(kpss.test(x, null = "Level")$p.value))
+}))
+
+stationnarite <- data.frame(Variable = rownames(stationnarite), round(stationnarite, 3),
+                            Conclusion = ifelse(stationnarite[, "ADF_p"] < 0.05 &
+                                                stationnarite[, "KPSS_p"] > 0.05,
+                                                "stationnaire", "à surveiller"))
+knitr::kable(stationnarite, row.names = FALSE)
+```
+
+L'ADF rejette la racine unitaire pour toutes les variables (sa p-value est plafonnée à 0,01 par la fonction). KPSS rejette la stationnarité à 5 % pour `var20_us` et `var20_uk` : les taux, surtout le SONIA, changent de régime (paliers de la Banque d'Angleterre). Ce n'est pas une racine unitaire, mais ces deux variables sont moins stables que les autres.
+
+# Ridge
+
+## Définition
+
+La régression **Ridge** est une régression linéaire dont les coefficients sont **pénalisés** pour limiter leur taille :
+
+$$\hat\beta = \arg\min_{\beta}\ \sum_{t}\Big(r_t - \beta_0 - x_{t-1}'\beta\Big)^2 + \lambda \sum_{j}\beta_j^2, \qquad \lambda \ge 0.$$
+
+- $\lambda = 0$ : régression linéaire usuelle ;
+- $\lambda$ grand : coefficients rétrécis vers 0 (sans jamais être exactement nuls).
+
+La pénalité évite le surapprentissage et rend l'estimation stable quand les variables sont **corrélées entre elles**, ce qui est le cas de nos moyennes mobiles. Le paramètre $\lambda$ est choisi par validation sur des données que le modèle n'a pas utilisées pour s'entraîner.
+
+## Hypothèses
+
+| Hypothèse | Pourquoi | Comment la vérifier |
+|--------------------|--------------------------|--------------------------|
+| **Relation linéaire** entre variables et cible | le modèle est linéaire | test RESET (Ramsey) |
+| **Variables standardisées** | la pénalité dépend de l'échelle | centrage et réduction avec les moyennes et écarts-types de l'apprentissage |
+| **Pas de fuite d'information** | une prévision honnête | variables de $t-1$ pour la cible $t$, $\lambda$ choisi sans toucher au test |
+| **Choix de** $\lambda$ respectant l'ordre du temps | la validation croisée aléatoire mélange passé et futur | validation par blocs successifs |
+| **Résidus sans autocorrélation** | sinon il reste de l'information exploitable | Ljung-Box sur les résidus |
+
+La colinéarité n'est pas une hypothèse à satisfaire : le Ridge la tolère. Nous la mesurons (corrélations, VIF) pour justifier le choix du Ridge. La normalité des erreurs n'est pas nécessaire pour prédire.
+
+## Estimation
+
+### Jeu de données
+
+Pour prévoir $r_t$, on utilise les variables de la séance $t-1$. Elles sont **centrées et réduites avec la moyenne et l'écart-type de l'apprentissage** : les coefficients sont alors comparables entre variables.
+
+```{r}
+X  <- as.matrix(auxiliaires[variables])
+Xl <- rbind(NA, X[-n, ])         # variables de la séance précédente
+y  <- ftse$Log_Rendement         # cible
+
+app <- train[train >= 252]       # première cible dont les variables de la veille sont complètes
+
+moyennes <- colMeans(Xl[app, ])
+ecarts   <- apply(Xl[app, ], 2, sd)
+Xs <- sweep(sweep(Xl, 2, moyennes), 2, ecarts, "/")
+
+c(apprentissage = length(app), test = length(test), manquants_test = sum(is.na(Xs[test, ])))
+```
+
+### Choix de $\lambda$
+
+Validation **dans l'ordre du temps** : l'apprentissage est coupé en 6 blocs successifs. Pour $k = 1, \dots, 5$, on estime le modèle sur les blocs $1$ à $k$ et on mesure l'erreur quadratique sur le bloc $k+1$. On retient le $\lambda$ qui minimise l'erreur moyenne. Pour comparer, on calcule l'erreur d'une **prévision nulle** ($\hat r_t = 0$, la marche aléatoire).
+
+```{r}
+grille <- 10^seq(-4, 3, length.out = 100)
+blocs  <- cut(seq_along(app), 6, labels = FALSE)
+
+erreur_val <- sapply(1:5, function(k) {
+  a <- app[blocs <= k]
+  v <- app[blocs == k + 1]
+  f <- glmnet(Xs[a, ], y[a], alpha = 0, lambda = grille, standardize = FALSE)
+  colMeans((y[v] - predict(f, Xs[v, ]))^2)
+})
+
+lambdas <- sort(grille, decreasing = TRUE)      # ordre renvoyé par glmnet
+mse_val <- rowMeans(erreur_val)
+mse_nul <- sapply(1:5, function(k) mean(y[app[blocs == k + 1]]^2))
+
+lambda_opt <- lambdas[which.min(mse_val)]
+
+c(lambda_opt = lambda_opt,
+  MSE_ridge = min(mse_val), MSE_prevision_nulle = mean(mse_nul),
+  gain_pct = 100 * (1 - min(mse_val) / mean(mse_nul)))
+
+# Rapport erreur Ridge / erreur de la prévision nulle, pour chaque bloc de validation
+round(erreur_val[which.min(mse_val), ] / mse_nul, 3)
+```
+
+```{r}
+#| fig-width: 8
+#| fig-height: 4
+par(oma = c(1.5, 0, 0, 0))  # place pour la source
+plot(log10(lambdas), mse_val, type = "l", lwd = 2,
+     xlab = expression(log[10](lambda)), ylab = "Erreur quadratique de validation",
+     main = "Choix de lambda par validation dans l'ordre du temps")
+abline(h = mean(mse_nul), lty = 2, col = "grey40")
+abline(v = log10(lambda_opt), col = "red", lty = 2)
+legend("bottomright", bty = "n", lty = c(1, 2, 2), col = c("black", "grey40", "red"), lwd = c(2, 1, 1),
+       legend = c("Ridge", "Prévision nulle", "lambda retenu"))
+mtext("Source : Données FTSE 100, Yahoo Finance ; variables explicatives : FRED, AI-GPR, Yahoo Finance", side = 1, outer = TRUE, line = 0, adj = 1, cex = 0.8, col = "grey40")
+```
+
+### Estimation finale
+
+On réestime le Ridge sur tout l'apprentissage avec le $\lambda$ retenu. Les coefficients sont en points de pourcentage de rendement, pour une hausse d'un écart-type de la variable ; on les compare à ceux de la régression linéaire usuelle (MCO).
+
+```{r}
+ridge <- glmnet(Xs[app, ], y[app], alpha = 0, lambda = lambda_opt, standardize = FALSE)
+mco   <- lm(y[app] ~ Xs[app, ])
+
+knitr::kable(data.frame(Variable = variables,
+                        Ridge = round(as.numeric(coef(ridge))[-1], 3),
+                        MCO   = round(unname(coef(mco))[-1], 3)))
+```
+
+### Vérification des hypothèses
+
+**Linéarité** : test RESET sur la régression linéaire. $H_0$ : la relation est linéaire.
+
+```{r}
+resettest(mco, power = 2:3, type = "fitted")
+```
+
+**Autocorrélation des résidus** du Ridge : Ljung-Box (classique) et test robuste, comme pour les modèles précédents.
+
+```{r}
+residus <- y[app] - as.numeric(predict(ridge, Xs[app, ]))
+retards <- c(10, 15, 20)
+
+data.frame(h = retards,
+           Ljung_Box_p = sapply(retards, function(h) Box.test(residus, lag = h, type = "Ljung-Box")$p.value),
+           Robuste_p   = sapply(retards, function(h) q_robuste(residus, h)))
+```
+
+### Prévision sur le test
+
+```{r}
+r_prev     <- as.numeric(predict(ridge, Xs[test, ]))
+prev_ridge <- ftse$Close[test - 1] * exp(r_prev / 100)
+perf_ridge <- erreurs(ftse$Close[test], prev_ridge)
+
+knitr::kable(rbind(`Marche aléatoire` = perf_ma, `Ridge` = perf_ridge),
+             digits = 3, caption = "Erreurs de prévision du prix sur le test")
+
+# Erreur sur les rendements
+c(RMSE_marche_aleatoire = sqrt(mean(y[test]^2)), RMSE_ridge = sqrt(mean((y[test] - r_prev)^2)))
+
+# Diebold-Mariano contre la marche aléatoire (erreurs sur le prix)
+forecast::dm.test(ftse$Close[test] - prev_ridge, ftse$Close[test] - prev_ma, h = 1, power = 2)$p.value
+```
+
+```{r}
+#| fig-width: 10
+#| fig-height: 7
+par(oma = c(1.5, 0, 0, 0))  # place pour la source
+par(mfrow = c(2, 1), mar = c(3, 4, 3, 1))
+
+zoom <- tail(seq_along(test), 60)
+plot(ftse$Date[test][zoom], ftse$Close[test][zoom], type = "l", lwd = 2,
+     main = "Cours observé et prévu (60 dernières séances du test)", xlab = "", ylab = "Points")
+lines(ftse$Date[test][zoom], prev_ridge[zoom], col = "red", lty = 2)
+legend("bottomleft", legend = c("Observé", "Ridge"), col = c("black", "red"), lty = c(1, 2), bty = "n")
+
+plot(ftse$Date[test], y[test], type = "l", col = "grey50",
+     main = "Log-rendements observés et prévus (période de test)", xlab = "", ylab = "Log-rendement (%)")
+lines(ftse$Date[test], r_prev, col = "red", lwd = 2)
+legend("topleft", legend = c("Observé", "Ridge"), col = c("grey50", "red"), lty = 1, bty = "n")
+
+mtext("Source : Données FTSE 100, Yahoo Finance ; variables explicatives : FRED, AI-GPR, Yahoo Finance", side = 1, outer = TRUE, line = 0, adj = 1, cex = 0.8, col = "grey40")
+par(mfrow = c(1, 1))
+```
+
+### Conclusion
+
+- **Choix de** $\lambda$ : $\lambda = 0{,}34$. Sur les blocs de validation, le Ridge réduit l'erreur quadratique de **5 %** par rapport à la prévision nulle (0,854 contre 0,898, en %²), et fait mieux sur chacun des 5 blocs.
+- **Coefficients** : les variables qui comptent sont la variation du VIX ($-0{,}11$ point par écart-type) et l'écart S&P 500 – FTSE ($+0{,}10$ point). La régression linéaire donne aux moyennes mobiles des coefficients de signes opposés et de grande taille ($-0{,}11$ et $+0{,}12$ pour `ecart_mm5` et `ecart_mmp5`) : c'est l'effet de la corrélation de 0,98 entre elles. Le Ridge les ramène près de 0.
+- **Hypothèses** : le test RESET ne rejette pas la linéarité (p = 0,37). Le Ljung-Box classique rejette l'absence d'autocorrélation des résidus (p entre $4 \times 10^{-4}$ et $3 \times 10^{-6}$), mais le test robuste ne la rejette pas (p entre 0,38 et 0,56) : comme pour les rendements, les résidus sont un **bruit blanc faible**.
+- **Test** : le Ridge **ne bat pas la marche aléatoire**. RMSE du prix de 79,27 contre 79,17, MAE de 59,80 contre 58,89, et Diebold-Mariano p = 0,94 : les deux prévisions ne sont pas significativement différentes.
+
+Le gain de 5 % observé en validation disparaît sur le test. La période de test est plus calme que l'apprentissage (écart-type des rendements de 0,76 % contre 0,97 %), et les deux variables utiles (VIX, S&P 500) agissent surtout les jours de choc.
+
+**Phrase pour l'oral :** « Le Ridge repère deux informations utiles, le VIX et l'écart avec Wall Street, et gagne 5 % d'erreur en validation. Mais sur l'année de test, calme, il ne fait pas mieux que la marche aléatoire. »
+
+# LSTM
+
+## Définition
+
+Le **LSTM** (*Long Short-Term Memory*) est un réseau de neurones récurrent. Il lit une **séquence** des $L$ derniers jours de variables $x_{t-L}, \dots, x_{t-1}$ et garde une **mémoire** de ce qu'il a vu, grâce à un état de cellule $c_t$ et trois portes qui décident quoi oublier, quoi ajouter et quoi transmettre :
+
+$$
+\begin{aligned}
+f_t &= \sigma(W_f [h_{t-1}, x_t] + b_f) && \text{(porte d'oubli)}\\
+i_t &= \sigma(W_i [h_{t-1}, x_t] + b_i) && \text{(porte d'entrée)}\\
+\tilde c_t &= \tanh(W_c [h_{t-1}, x_t] + b_c) && \text{(information candidate)}\\
+c_t &= f_t \odot c_{t-1} + i_t \odot \tilde c_t && \text{(mémoire)}\\
+o_t &= \sigma(W_o [h_{t-1}, x_t] + b_o) && \text{(porte de sortie)}\\
+h_t &= o_t \odot \tanh(c_t) && \text{(sortie)}
+\end{aligned}
+$$
+
+La dernière sortie $h$ alimente une couche qui donne la prévision de $r_t$. Contrairement au Ridge, le LSTM peut capter des relations **non linéaires** et dépendantes de l'ordre des jours.
+
+## Hypothèses
+
+Le LSTM n'est pas un modèle statistique : il n'a pas d'hypothèses formelles sur les erreurs, donc pas de test d'hypothèses au sens strict. Il a des **conditions de bon fonctionnement** à vérifier ou à fixer :
+
+| Condition | Pourquoi | Comment la traiter |
+|--------------------|--------------------------|--------------------------|
+| **Variables stationnaires** | le réseau apprend des relations stables | ADF et KPSS (voir le protocole commun) |
+| **Variables standardisées** | les fonctions $\sigma$ et $\tanh$ saturent pour de grandes valeurs | moyennes et écarts-types de l'apprentissage |
+| **Pas de fuite d'information** | une prévision honnête | séquences construites avec des variables antérieures à la cible ; arrêt de l'entraînement décidé sans toucher au test |
+| **Longueur de séquence** $L$ | trop courte : pas de mémoire ; trop longue : bruit | à choisir sur un échantillon de validation |
+| **Validation dans l'ordre du temps** | éviter la fuite entre validation et apprentissage | dernier bloc de l'apprentissage en validation, arrêt précoce |
+| **Assez de données** | un réseau a beaucoup de paramètres | environ 3 800 séances et un signal faible : risque élevé de surapprentissage, donc réseau petit |
+| **Reproductibilité** | l'initialisation est aléatoire | graine fixée et résultats moyennés sur plusieurs entraînements |
+
+## Estimation
+
+### Jeu de données
+
+Pour prévoir $r_t$, le réseau reçoit la séquence des $L$ séances précédentes de variables : celles de $t-L$ à $t-1$. Les variables sont celles du Ridge, déjà standardisées avec l'apprentissage (`Xs`, où la ligne $t$ contient les variables de $t-1$). La cible est divisée par son écart-type d'apprentissage pour que l'entraînement soit stable ; les prévisions sont ensuite remises à l'échelle.
+
+```{r}
+p  <- length(variables)
+sy <- sd(y[app])
+ys <- y / sy
+
+# Séquences de L lignes de Xs se terminant à la ligne t : tableau (observations, L, variables)
+sequences <- function(lignes, L) {
+  s <- array(NA_real_, c(length(lignes), L, p))
+  for (i in seq_along(lignes)) s[i, , ] <- Xs[(lignes[i] - L + 1):lignes[i], ]
+  s
+}
+
+# Une séquence de longueur L est complète à partir de la ligne 251 + L
+c(sd_cible = sy, sequence_complete_pour_L_5 = 251 + 5, sequence_complete_pour_L_20 = 251 + 20)
+```
+
+### Le réseau
+
+Une couche LSTM de 8 unités, un *dropout* de 20 % (des unités éteintes au hasard pendant l'entraînement pour limiter le surapprentissage) et une couche linéaire qui donne la prévision. Entraînement par Adam (pas d'apprentissage $10^{-3}$, pénalité $10^{-4}$ sur les poids), perte quadratique, paquets de 64 séances.
+
+```{r}
+reseau <- nn_module(
+  initialize = function(p, h) {
+    self$lstm   <- nn_lstm(p, h, batch_first = TRUE)
+    self$dropout <- nn_dropout(0.2)
+    self$sortie <- nn_linear(h, 1)
+  },
+  forward = function(x) {
+    o <- self$lstm(x)[[1]]
+    self$sortie(self$dropout(o[, dim(o)[2], ]))$squeeze(2)
+  }
+)
+
+# Entraîne le réseau ; si 'valid' est donné, renvoie l'erreur de validation à chaque époque
+entrainer <- function(entr, valid, L, epoques, graine, h = 8) {
+  torch_manual_seed(graine)
+  xt <- torch_tensor(sequences(entr, L), dtype = torch_float())
+  yt <- torch_tensor(ys[entr], dtype = torch_float())
+  if (!is.null(valid)) {
+    xv <- torch_tensor(sequences(valid, L), dtype = torch_float())
+    yv <- torch_tensor(ys[valid], dtype = torch_float())
+  }
+  modele <- reseau(p, h)
+  opt <- optim_adam(modele$parameters, lr = 1e-3, weight_decay = 1e-4)
+  pertes <- numeric(0)
+
+  for (e in 1:epoques) {
+    modele$train()
+    ordre <- torch_randperm(length(entr)) + 1L
+    for (b in seq(1, length(entr), by = 64)) {
+      j <- ordre[b:min(b + 63, length(entr))]
+      opt$zero_grad()
+      perte <- nnf_mse_loss(modele(xt[j, , ]), yt[j])
+      perte$backward()
+      opt$step()
+    }
+    if (!is.null(valid)) {
+      modele$eval()
+      with_no_grad(pertes <- c(pertes, nnf_mse_loss(modele(xv), yv)$item()))
+    }
+  }
+  list(modele = modele, pertes = pertes)
+}
+```
+
+### Choix de $L$ et du nombre d'époques
+
+Validation dans l'ordre du temps : le dernier des 6 blocs de l'apprentissage sert de validation, les 5 premiers à l'entraînement. Pour chaque longueur $L \in \{5, 10, 20\}$, on entraîne le réseau avec 3 graines et on suit l'erreur de validation, moyennée sur les graines, époque par époque. Nous retenons le $L$ et le nombre d'époques qui minimisent cette erreur : c'est l'**arrêt précoce**.
+
+```{r}
+blocs   <- cut(seq_along(app), 6, labels = FALSE)
+longueurs <- c(5, 10, 20)
+graines_val <- 1:3
+epoques_max <- 30
+
+courbes <- sapply(longueurs, function(L) {
+  lignes <- app[app >= 251 + L]
+  b <- blocs[match(lignes, app)]
+  pertes <- sapply(graines_val, function(g)
+    entrainer(lignes[b <= 5], lignes[b == 6], L, epoques_max, g)$pertes)
+  rowMeans(pertes)
+})
+colnames(courbes) <- paste0("L = ", longueurs)
+
+# Erreur de la prévision nulle sur le bloc de validation (échelle de la cible divisée par son écart-type)
+mse_nul <- mean(ys[app[blocs == 6]]^2)
+
+knitr::kable(data.frame(L = longueurs,
+                        Epoque_optimale = apply(courbes, 2, which.min),
+                        Erreur_validation = round(apply(courbes, 2, min), 4),
+                        Prevision_nulle = round(mse_nul, 4)),
+             row.names = FALSE)
+
+L_opt       <- longueurs[which.min(apply(courbes, 2, min))]
+epoques_opt <- which.min(courbes[, which.min(apply(courbes, 2, min))])
+c(L_opt = L_opt, epoques_opt = epoques_opt)
+```
+
+```{r}
+#| fig-width: 8
+#| fig-height: 4
+par(oma = c(1.5, 0, 0, 0))  # place pour la source
+matplot(courbes, type = "l", lty = 1, lwd = 2, col = c("black", "blue", "darkgreen"),
+        xlab = "Époque", ylab = "Erreur quadratique de validation",
+        main = "LSTM : erreur de validation selon l'époque")
+abline(h = mse_nul, lty = 2, col = "grey40")
+abline(v = epoques_opt, lty = 2, col = "red")
+legend("topright", bty = "n", lty = c(1, 1, 1, 2, 2), lwd = c(2, 2, 2, 1, 1),
+       col = c("black", "blue", "darkgreen", "grey40", "red"),
+       legend = c(colnames(courbes), "Prévision nulle", "Époque retenue"))
+mtext("Source : Données FTSE 100, Yahoo Finance ; variables explicatives : FRED, AI-GPR, Yahoo Finance", side = 1, outer = TRUE, line = 0, adj = 1, cex = 0.8, col = "grey40")
+```
+
+### Entraînement final
+
+On réentraîne le réseau sur **tout l'apprentissage** avec le $L$ et le nombre d'époques retenus. Comme l'initialisation est aléatoire, on entraîne 5 réseaux avec des graines différentes et on **moyenne leurs prévisions**.
+
+```{r}
+lignes_app  <- app[app >= 251 + L_opt]
+graines_fin <- 1:5
+
+reseaux <- lapply(graines_fin, function(g) entrainer(lignes_app, NULL, L_opt, epoques_opt, g)$modele)
+
+prevoir <- function(modele, lignes) {
+  modele$eval()
+  with_no_grad(as.numeric(modele(torch_tensor(sequences(lignes, L_opt), dtype = torch_float()))))
+}
+
+prev_graines <- sapply(reseaux, prevoir, lignes = test)   # une colonne par graine
+r_prev_lstm  <- sy * rowMeans(prev_graines)
+
+# Les 5 réseaux donnent-ils des prévisions proches ?
+round(c(correlation_moyenne_entre_graines = mean(cor(prev_graines)[upper.tri(cor(prev_graines))]),
+        ecart_type_prevision = sd(r_prev_lstm)), 4)
+```
+
+### Prévision sur le test
+
+```{r}
+prev_lstm <- ftse$Close[test - 1] * exp(r_prev_lstm / 100)
+perf_lstm <- erreurs(ftse$Close[test], prev_lstm)
+
+knitr::kable(rbind(`Marche aléatoire` = perf_ma, `Ridge` = perf_ridge, `LSTM` = perf_lstm),
+             digits = 3, caption = "Erreurs de prévision du prix sur le test")
+
+# Erreur sur les rendements
+c(RMSE_marche_aleatoire = sqrt(mean(y[test]^2)),
+  RMSE_ridge = sqrt(mean((y[test] - r_prev)^2)),
+  RMSE_lstm  = sqrt(mean((y[test] - r_prev_lstm)^2)))
+
+# Diebold-Mariano (erreurs sur le prix) : LSTM contre la marche aléatoire, puis contre le Ridge
+e_lstm <- ftse$Close[test] - prev_lstm
+c(contre_marche_aleatoire = forecast::dm.test(e_lstm, ftse$Close[test] - prev_ma, h = 1, power = 2)$p.value,
+  contre_ridge            = forecast::dm.test(e_lstm, ftse$Close[test] - prev_ridge, h = 1, power = 2)$p.value)
+```
+
+```{r}
+#| fig-width: 10
+#| fig-height: 7
+par(oma = c(1.5, 0, 0, 0))  # place pour la source
+par(mfrow = c(2, 1), mar = c(3, 4, 3, 1))
+
+zoom <- tail(seq_along(test), 60)
+plot(ftse$Date[test][zoom], ftse$Close[test][zoom], type = "l", lwd = 2,
+     main = "Cours observé et prévu (60 dernières séances du test)", xlab = "", ylab = "Points")
+lines(ftse$Date[test][zoom], prev_lstm[zoom], col = "red", lty = 2)
+legend("bottomleft", legend = c("Observé", "LSTM"), col = c("black", "red"), lty = c(1, 2), bty = "n")
+
+plot(ftse$Date[test], y[test], type = "l", col = "grey50",
+     main = "Log-rendements observés et prévus (période de test)", xlab = "", ylab = "Log-rendement (%)")
+lines(ftse$Date[test], r_prev_lstm, col = "red", lwd = 2)
+legend("topleft", legend = c("Observé", "LSTM"), col = c("grey50", "red"), lty = 1, bty = "n")
+
+mtext("Source : Données FTSE 100, Yahoo Finance ; variables explicatives : FRED, AI-GPR, Yahoo Finance", side = 1, outer = TRUE, line = 0, adj = 1, cex = 0.8, col = "grey40")
+par(mfrow = c(1, 1))
+```
+
+### Conclusion
+
+- **Réglages** : les trois longueurs $L$ donnent des erreurs de validation presque identiques (0,4838 ; 0,4829 et 0,4830). Nous retenons $L = 10$ et **7 époques**. L'erreur de validation est alors de 3,5 % sous celle de la prévision nulle (0,4829 contre 0,5006). Au-delà de 20 époques, le réseau **surapprend** : son erreur dépasse celle de la prévision nulle.
+- **Stabilité** : les 5 réseaux (graines différentes) donnent des prévisions proches (corrélation moyenne de 0,89), et la prévision moyenne a un écart-type de 0,15 %, bien plus petit que celui des rendements (0,76 %). Le réseau prévoit des rendements très proches de zéro.
+- **Test** : le LSTM **ne bat pas la marche aléatoire**. RMSE du prix de 79,26 contre 79,17 pour la marche aléatoire et 79,27 pour le Ridge ; Diebold-Mariano : p = 0,93 contre la marche aléatoire et p = 0,99 contre le Ridge.
+
+Le LSTM, qui peut représenter des relations non linéaires et tenir compte des 10 derniers jours, ne fait pas mieux que le Ridge, qui est linéaire et n'utilise que la veille. L'information supplémentaire qu'on espérait y trouver n'existe pas dans ces variables.
+
+**Phrase pour l'oral :** « Le LSTM gagne 3,5 % en validation, puis ne fait pas mieux que la marche aléatoire sur le test : il ne trouve pas dans nos variables de relation non linéaire que le Ridge n'aurait pas déjà vue. »
+
+## Export des prévisions
+
+Le fichier `données/previsions.csv` (créé dans `exploration.qmd`) a été importé au début de ce fichier. Le fichier est relu juste avant d'être modifié ; la colonne de ce modèle y est ajoutée, ou remplacée si elle existe déjà, puis le fichier est réexporté. `comparaison.qmd` relit ce fichier.
+
+```{r}
+# Log-rendement prévu
+
+# Relecture juste avant la modification : seules les colonnes de ce modèle changent,
+# même si l'objet `previsions` en mémoire date d'une exécution précédente
+previsions <- read_csv(fichier_prev, show_col_types = FALSE)
+
+previsions[["Ridge"]] <- r_prev
+previsions[["LSTM"]] <- r_prev_lstm
+
+write_csv(previsions, fichier_prev)
+```

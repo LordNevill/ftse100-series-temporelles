@@ -1,0 +1,297 @@
+---
+title: "Exploration"
+subtitle: "Séries temporelles avancées – Projet FTSE 100"
+author: ""
+date: today
+lang: fr
+format:
+  html:
+    toc: true
+    number-sections: false
+    code-fold: false
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+```{r}
+#| label: setup
+#| include: false
+library(readr)
+library(dplyr)
+library(timeDate)  # jours fériés de la place de Londres
+library(tseries)   # tests de stationnarité (ADF, KPSS)
+library(rugarch)   # modèles GARCH
+library(fracdiff)  # mémoire longue (FARIMA)
+
+# Données produites par pretraitement.qmd
+dossier <- Find(dir.exists, c("code/données", "projet/code/données", "données"))
+donnees <- read_csv(file.path(dossier, "ftse100_pretraite.csv"), show_col_types = FALSE)
+
+ftse <- donnees |>
+  select(Date, Close) |>
+  mutate(
+    Log_Prix      = log(Close),
+    Rendement     = (Close - lag(Close)) / lag(Close),
+    Log_Rendement = 100 * (Log_Prix - lag(Log_Prix))
+  )
+
+# Découpe apprentissage et test
+h_test <- 250
+n      <- nrow(ftse)
+train  <- 1:(n - h_test)        # positions des lignes d'apprentissage
+test   <- (n - h_test + 1):n    # positions des 250 dernières lignes
+appr   <- ftse[train, ]         # échantillon d'apprentissage
+```
+
+## Exploration
+
+L'exploration porte **uniquement sur l'échantillon d'apprentissage** (`appr`, 4 018 séances) : les 250 séances de test ne doivent influencer aucun choix de modèle.
+
+### EDA du prix
+
+Avant de modéliser, nous décrivons le prix de clôture : sa **tendance**, sa **saisonnalité** et ses **valeurs extrêmes**. Le bloc de graphiques ci-dessous résume l'analyse ; les paragraphes suivants donnent les chiffres.
+
+```{r}
+#| fig-width: 12
+#| fig-height: 8
+par(oma = c(1.5, 0, 0, 0))  # place pour la source
+par(mfrow = c(2, 2), mar = c(3, 4, 3, 1))
+
+# Droite de régression du prix sur le temps (sert à mesurer la part de variance qu'une droite explique)
+jour   <- seq_len(nrow(appr))
+droite <- lm(appr$Close ~ jour)
+
+# Décomposition STL du log-prix (cycle annuel de 252 séances)
+dec      <- stl(ts(appr$Log_Prix, frequency = 252), s.window = "periodic", robust = TRUE)
+comp     <- dec$time.series
+reste    <- as.numeric(comp[, "remainder"])
+z_reste  <- (reste - median(reste)) / mad(reste)   # écart robuste à la tendance
+atypique <- which(abs(z_reste) > 3)
+
+# 1. Tendance
+plot(appr$Date, appr$Close, type = "l", col = "grey40",
+     main = "Tendance : prix de clôture et tendance (STL)", xlab = "", ylab = "Points")
+lines(appr$Date, exp(comp[, "trend"]), col = "red", lwd = 2)   # tendance STL, remise à l'échelle du prix
+mars <- which(appr$Date >= as.Date("2020-02-01") & appr$Date <= as.Date("2020-04-30"))
+bas  <- mars[which.min(appr$Close[mars])]            # point le plus bas de la chute de mars 2020
+points(appr$Date[bas], appr$Close[bas], col = "red", pch = 19)
+text(appr$Date[bas], appr$Close[bas], labels = format(appr$Date[bas], "%d/%m/%Y"), pos = 4, cex = 0.8)
+legend("topleft", bty = "n", legend = c("Prix", "Tendance (STL)"),
+       col = c("grey40", "red"), lty = 1, lwd = c(1, 2))
+
+# 2. Saisonnalité : trois années du cycle annuel (identique chaque année avec s.window = "periodic")
+trois <- 1:(3 * 252)                                  # trois ans de séances
+plot(appr$Date[trois], 100 * as.numeric(comp[trois, "seasonal"]), type = "l", col = "blue", lwd = 2,
+     main = "Saisonnalité : trois ans du cycle annuel (STL)", xlab = "", ylab = "%")
+abline(h = 0, col = "grey70")
+
+# 3. Valeurs extrêmes : écart à la tendance, jours atypiques en rouge
+plot(appr$Date, z_reste, type = "l", col = "grey40",
+     main = "Valeurs extrêmes : écart à la tendance (écart robuste)", xlab = "", ylab = "Écart robuste")
+abline(h = c(-3, 3), col = "red", lty = 2)
+points(appr$Date[atypique], z_reste[atypique], col = "red", pch = 19, cex = 0.6)
+legend("bottomleft", bty = "n",
+       legend = c("Jours atypiques (|écart| > 3)", "Seuil ±3"x),
+       col = "red", pch = c(19, NA), lty = c(NA, 2), pt.cex = 0.6)
+
+# 4. Autocorrélation du prix : décroissance très lente
+acf(appr$Close, lag.max = 252, main = "Autocorrélation du prix", xlab = "Retard", ylab = "ACF")
+
+mtext("Source : Données FTSE 100, Yahoo Finance", side = 1, outer = TRUE, line = 0, adj = 1, cex = 0.8, col = "grey40")
+par(mfrow = c(1, 1))
+```
+
+#### Tendance
+
+```{r}
+annees <- as.numeric(diff(range(appr$Date))) / 365.25
+c(debut = appr$Close[1], fin = tail(appr$Close, 1),
+  hausse_pct          = 100 * (tail(appr$Close, 1) / appr$Close[1] - 1),
+  hausse_annuelle_pct = 100 * ((tail(appr$Close, 1) / appr$Close[1])^(1 / annees) - 1),
+  R2_droite           = summary(droite)$r.squared)
+```
+
+L'indice passe de 5 500 à 9 692 points : **+76 %** sur la période, soit environ **+3,6 % par an**. La courbe rouge est la tendance de la décomposition STL (détaillée plus bas) : elle suit les creux de 2011-2012 et de 2020 puis l'accélération finale. Une simple droite n'explique que 69 % de la variance du prix : la tendance n'est pas linéaire.
+
+#### Saisonnalité
+
+La décomposition **STL** sépare le log-prix en une tendance, une composante saisonnière et un résidu : $\log P_t = T_t + S_t + R_t$. Nous supposons un cycle annuel de 252 séances (approximation du nombre de séances par an). La **force** de chaque composante vaut $\max\!\big(0,\ 1 - \mathrm{Var}(R_t) / \mathrm{Var}(X_t + R_t)\big)$, avec $X_t = T_t$ ou $S_t$ : proche de 1, la composante domine ; proche de 0, elle est négligeable.
+
+```{r}
+#| fig-width: 10
+#| fig-height: 8
+par(oma = c(1.5, 0, 0, 0))  # place pour la source
+par(mfrow = c(4, 1), mar = c(2, 4, 3, 1))
+dates <- appr$Date
+
+# Log-prix et tendance : même axe
+plot(dates, appr$Log_Prix, type = "l", col = "grey40",
+     main = "Log-prix observé", xlab = "", ylab = "log-prix")
+plot(dates, comp[, "trend"], type = "l", col = "red", lwd = 2, ylim = range(appr$Log_Prix),
+     main = "Tendance (même axe que le log-prix)", xlab = "", ylab = "log-prix")
+
+# Saisonnalité et résidu : même axe, en % (log-prix ≈ %), pour comparer leurs poids
+echelle <- 100 * range(comp[, "seasonal"], comp[, "remainder"])
+plot(dates, 100 * comp[, "seasonal"], type = "l", col = "blue", ylim = echelle,
+     main = "Saisonnalité (même axe que le résidu)", xlab = "", ylab = "%")
+abline(h = 0, col = "grey70")
+plot(dates, 100 * comp[, "remainder"], type = "l", col = "grey40", ylim = echelle,
+     main = "Résidu", xlab = "", ylab = "%")
+abline(h = 0, col = "grey70")
+
+mtext("Source : Données FTSE 100, Yahoo Finance", side = 1, outer = TRUE, line = 0, adj = 1, cex = 0.8, col = "grey40")
+par(mfrow = c(1, 1))
+```
+
+```{r}
+force <- function(x) max(0, 1 - var(comp[, "remainder"]) / var(x + comp[, "remainder"]))
+c(force_tendance = force(comp[, "trend"]),
+  force_saisonnalite = force(comp[, "seasonal"]),
+  amplitude_saisonniere_pct = 100 * diff(range(comp[, "seasonal"])))
+```
+
+La force de la **tendance** est de **0,92** : elle domine. Celle de la **saisonnalité** est de **0,045**, soit presque nulle : la composante saisonnière varie de 4 % au plus d'un bout à l'autre du cycle (environ ±2 %). Sur le graphique, le graphique montre trois années du cycle annuel (identique chaque année) : son amplitude est d'environ ±2 %, à comparer aux +76 % de la tendance (l'axe est zoomé, ce qui fait paraître le cycle plus marqué qu'il n'est). **Il n'y a pas de saisonnalité exploitable.**
+
+#### Valeurs extrêmes
+
+Le résidu $R_t$ mesure l'écart du prix à sa tendance. Nous le centrons et le réduisons avec des mesures **robustes** (médiane et écart absolu médian, peu sensibles aux valeurs extrêmes elles-mêmes) : un jour est atypique si son écart robuste dépasse 3 en valeur absolue, ce qui correspond ici à environ ±8 % d'écart à la tendance.
+
+```{r}
+extremes <- order(abs(z_reste), decreasing = TRUE)[1:5]
+data.frame(Date = appr$Date[extremes], Prix = round(appr$Close[extremes]),
+           `Écart robuste` = round(z_reste[extremes], 1), check.names = FALSE)
+
+c(jours_atypiques = length(atypique), sur = nrow(appr))
+```
+
+Sur les 4 018 séances, **151 jours** (3,8 %) sont atypiques, et **tous sont sous la tendance** : aucun n'est au-dessus de +3. Ce sont les krachs et les fortes corrections (63 jours en 2020, 27 en 2011, 23 en 2016). Les cinq jours les plus atypiques sont tous en **mars 2020** (du 16 au 23 mars) : c'est le krach lié au Covid, avec un prix à 4 994 points le 23 mars. Le prix le plus bas de la période (4 806 points, le 1er juillet 2010) n'est pas atypique : il est bas parce que la tendance l'était alors.
+
+#### Conclusion de l'EDA
+
+Le prix a donc une **forte tendance**, **pas de saisonnalité** et un **krach en 2020**. Son autocorrélation décroît très lentement (dernier panneau du bloc), signe qu'il n'est pas stationnaire :
+
+```{r}
+retards <- c(1, 5, 21, 252)
+round(setNames(acf(appr$Close, lag.max = 252, plot = FALSE)$acf[retards + 1],
+               paste("retard", retards)), 3)
+```
+
+Le prix ne peut pas être modélisé directement : ses propriétés (niveau, variance) changent avec le temps. Les tests ADF et KPSS plus bas le confirment, et nous passons aux **log-rendements**.
+
+**Phrase pour l'oral :** « Le prix du FTSE monte de 76 % sur la période, sans saisonnalité, avec un krach en mars 2020. Son autocorrélation reste proche de 1 : il n'est pas stationnaire, donc on ne peut pas le modéliser tel quel, et on passe aux log-rendements. »
+
+### Graphiquement
+
+```{r}
+#| fig-width: 10
+#| fig-height: 7
+par(oma = c(1.5, 0, 0, 0))  # place pour la source
+par(mfrow = c(2, 2), mar = c(3, 4, 3, 1))
+
+plot(appr$Date, appr$Close, type = "l",
+     main = "Prix de clôture", xlab = "", ylab = "Points")
+
+plot(appr$Date, appr$Log_Prix, type = "l",
+     main = "Log-prix", xlab = "", ylab = "log(prix)")
+
+plot(appr$Date, appr$Rendement, type = "l",
+     main = "Rendements", xlab = "", ylab = "Rendement")
+
+plot(appr$Date, appr$Log_Rendement, type = "l",
+     main = "Log-rendements", xlab = "", ylab = "Log-rendement (%)")
+
+mtext("Source : Données FTSE 100, Yahoo Finance", side = 1, outer = TRUE, line = 0, adj = 1, cex = 0.8, col = "grey40")
+par(mfrow = c(1, 1))
+```
+
+**Prix et log-prix.** L'indice passe d'environ 5 500 points en janvier 2010 à 9 700 points en novembre 2025. La tendance est à la hausse, avec des ruptures marquées (en particulier la chute de mars 2020) puis une accélération sur la fin de période. Le logarithme resserre l'échelle mais conserve cette tendance. Le niveau moyen change au cours du temps : **les séries du prix et du log-prix ne sont pas stationnaires**.
+
+**Rendements et log-rendements.** Les deux séries, presque identiques, oscillent autour de zéro sans tendance : **leur allure est compatible avec la stationnarité**. Leur amplitude n'est toutefois pas régulière : les périodes agitées (2011, 2020) alternent avec des périodes calmes. Ce sont des **grappes de volatilité**, qui suggèrent que la variance conditionnelle dépend du passé. Les variations les plus fortes datent de mars 2020.
+
+**Choix des log-rendements.** Nous travaillons dans la suite avec $r_t = 100\,(\log P_t - \log P_{t-1})$ (en %), pour les raisons suivantes :
+
+- **Ils s'additionnent dans le temps** : sur $k$ séances, $r_t + r_{t-1} + \dots + r_{t-k+1} = 100\,\log(P_t / P_{t-k})$, alors que les rendements simples se composent par produit.
+- **Ils sont la différence première du log-prix** (à un facteur 100 près) : un modèle ARMA($p$, $q$) sur $r_t$ est un modèle ARIMA($p$, 1, $q$) sur $\log P_t$.
+- **Le retour au prix est immédiat** : $P_t = P_{t-1} \, e^{r_t / 100}$, ce qui garantit un prix prévu positif.
+- **Ils restent faciles à interpréter** : $r_t = 100\,\log(1 + R_t) \approx 100\,R_t$ pour les petites variations : c'est le rendement en %.
+
+Ces conclusions reposent sur la seule lecture des graphiques. Elles restent à confirmer par les tests de stationnarité.
+
+### Stationnarité
+
+**Rappel.** Une série $(X_t)$ est stationnaire au second ordre si trois conditions sont réunies :
+
+1.  $E[X_t] = \mu$ constante ;
+2.  $\mathrm{Var}(X_t) = \sigma^2$ constante et finie ;
+3.  $\mathrm{Cov}(X_t, X_{t+h}) = \gamma(h)$, qui ne dépend que de $h$.
+
+Les tests ci-dessous ne vérifient pas ces trois conditions une par une : nous testons ici **uniquement la présence d'une racine unitaire**.
+
+#### Test ADF
+
+**Rappel.** Le test de Dickey-Fuller augmenté recherche une **racine unitaire**. Il repose sur la régression
+
+$$
+\Delta X_t = \alpha + \beta t + \gamma X_{t-1} + \sum_{i=1}^{k} \delta_i \Delta X_{t-i} + \varepsilon_t
+$$
+
+- $H_0$ : $\gamma = 0$, il existe une racine unitaire (série **non stationnaire**).
+- $H_1$ : $\gamma < 0$, la série est **stationnaire** autour d'une tendance linéaire.
+
+Les $k$ retards de $\Delta X_t$ servent à absorber l'autocorrélation, pour que $\varepsilon_t$ soit un bruit blanc. Par défaut, `adf.test()` prend $k = \lfloor (n-1)^{1/3} \rfloor$, soit 15 ici. Nous rejetons $H_0$ si la p-value est inférieure à 0,05.
+
+```{r}
+adf.test(appr$Close)
+adf.test(appr$Log_Prix)
+adf.test(na.omit(appr$Rendement))
+adf.test(na.omit(appr$Log_Rendement))
+```
+
+**Conclusions** (la valeur 0,01 affichée par R signifie « inférieure à 0,01 ») :
+
+- **Prix** : la p-value de 0,14 dépasse 0,05, nous ne rejetons pas l'hypothèse de racine unitaire.
+- **Log-prix** : la p-value de 0,039 est inférieure à 0,05, nous rejetons de justesse la racine unitaire au profit d'une stationnarité autour d'une tendance (ce rejet ne tiendrait pas au seuil de 1 %).
+- **Rendements** : la p-value inférieure à 0,01 conduit à rejeter la racine unitaire, la série est considérée comme stationnaire.
+- **Log-rendements** : la p-value inférieure à 0,01 conduit à rejeter la racine unitaire, la série est considérée comme stationnaire.
+
+#### Test KPSS
+
+**Rappel.** Le test de Kwiatkowski-Phillips-Schmidt-Shin **inverse les hypothèses** de l'ADF.
+
+- $H_0$ : la série est **stationnaire**, autour d'une constante (`null = "Level"`) ou d'une tendance linéaire (`null = "Trend"`).
+- $H_1$ : il existe une racine unitaire (série **non stationnaire**).
+
+Pour le prix et le log-prix, qui présentent une tendance, nous testons la stationnarité autour d'une tendance, comme dans l'ADF. Pour les rendements, qui oscillent autour d'un niveau fixe, nous la testons autour d'une constante. Nous rejetons $H_0$ si la p-value est inférieure à 0,05.
+
+```{r}
+kpss.test(appr$Close, null = "Trend")
+kpss.test(appr$Log_Prix, null = "Trend")
+kpss.test(na.omit(appr$Rendement), null = "Level")
+kpss.test(na.omit(appr$Log_Rendement), null = "Level")
+```
+
+**Conclusions** (R borne les p-values affichées entre 0,01 et 0,1) :
+
+- **Prix** : la p-value inférieure à 0,01 conduit à rejeter la stationnarité autour d'une tendance.
+- **Log-prix** : la p-value inférieure à 0,01 conduit à rejeter la stationnarité autour d'une tendance.
+- **Rendements** : la p-value supérieure à 0,1 ne permet pas de rejeter la stationnarité.
+- **Log-rendements** : la p-value supérieure à 0,1 ne permet pas de rejeter la stationnarité.
+
+**Bilan des deux tests.** Ils concordent pour trois séries : le prix n'est pas stationnaire, tandis que les rendements et les log-rendements le sont. Pour le **log-prix**, ils **se contredisent en partie** : l'ADF rejette la racine unitaire, mais le KPSS rejette la stationnarité autour d'une tendance. Ces tests portent surtout sur la présence d'une racine unitaire et ne vérifient pas que la variance est constante.
+
+**Conclusion de l'exploration.** Le prix et le log-prix ne sont pas stationnaires : leur niveau moyen change au cours du temps. Pour le log-prix, le rejet de l'ADF ne contredit pas ce constat, car une série stationnaire **autour d'une tendance** n'est pas stationnaire. Comme le KPSS rejette en outre qu'il suffise de retirer une tendance linéaire, nous choisissons de **différencier** ($d = 1$). Nous modélisons donc le log-rendement $r_t = 100\,(\log P_t - \log P_{t-1})$ : il est stationnaire d'après les deux tests, s'additionne dans le temps et permet de revenir simplement au prix.
+
+## Fichier des prévisions
+
+Les prévisions de tous les modèles sur le test sont rangées dans un seul fichier, `données/previsions.csv`, avec une ligne par séance du test et une colonne par modèle. Il est créé ici avec les seules dates du test. Ensuite, chaque fichier de modèle l'importe, ajoute ses prévisions (ou remplace sa colonne si elle existe déjà) et le réexporte.
+
+```{r}
+fichier_prev <- file.path(dossier, "previsions.csv")
+
+# Créé une seule fois : s'il existe déjà, les colonnes des modèles sont conservées
+if (!file.exists(fichier_prev)) write_csv(data.frame(Date = ftse$Date[test]), fichier_prev)
+
+colnames(read_csv(fichier_prev, show_col_types = FALSE))
+```

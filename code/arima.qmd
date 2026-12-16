@@ -1,0 +1,280 @@
+---
+title: "ARIMA"
+subtitle: "Séries temporelles avancées – Projet FTSE 100"
+author: ""
+date: today
+lang: fr
+format:
+  html:
+    toc: true
+    number-sections: false
+    code-fold: false
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+```{r}
+#| label: setup
+#| include: false
+library(readr)
+library(dplyr)
+library(timeDate)  # jours fériés de la place de Londres
+library(tseries)   # tests de stationnarité (ADF, KPSS)
+library(rugarch)   # modèles GARCH
+library(fracdiff)  # mémoire longue (FARIMA)
+
+# Données produites par pretraitement.qmd
+dossier <- Find(dir.exists, c("code/données", "projet/code/données", "données"))
+donnees <- read_csv(file.path(dossier, "ftse100_pretraite.csv"), show_col_types = FALSE)
+
+ftse <- donnees |>
+  select(Date, Close) |>
+  mutate(
+    Log_Prix      = log(Close),
+    Rendement     = (Close - lag(Close)) / lag(Close),
+    Log_Rendement = 100 * (Log_Prix - lag(Log_Prix))
+  )
+
+# Découpe apprentissage et test
+h_test <- 250
+n      <- nrow(ftse)
+train  <- 1:(n - h_test)        # positions des lignes d'apprentissage
+test   <- (n - h_test + 1):n    # positions des 250 dernières lignes
+appr   <- ftse[train, ]         # échantillon d'apprentissage
+
+# Repris de md_ref.qmd
+# Erreurs de prévision, réutilisables pour les autres modèles
+erreurs <- function(reel, prevu) {
+  e <- reel - prevu
+  c(MAE  = mean(abs(e)),
+    MSE  = mean(e^2),
+    RMSE = sqrt(mean(e^2)),
+    MAPE = 100 * mean(abs(e) / reel))  # en %
+}
+
+prev_ma <- ftse$Close[test - 1]        # cours de la veille
+perf_ma <- erreurs(ftse$Close[test], prev_ma)
+
+# Prévisions de tous les modèles (une colonne par modèle) : importées ici, complétées en fin de fichier
+fichier_prev <- file.path(dossier, "previsions.csv")   # créé par exploration.qmd
+stopifnot("previsions.csv est introuvable : rendre d'abord exploration.qmd" = file.exists(fichier_prev))
+previsions <- read_csv(fichier_prev, show_col_types = FALSE)
+stopifnot(identical(previsions$Date, ftse$Date[test]))
+```
+
+# Modèles univariés
+
+**Deux choses différentes à prévoir**
+
+| Question | Outil | Ce qu'on observe |
+|------------------------|------------------------|------------------------|
+| Demain, ça monte ou ça baisse, et de combien ? (**moyenne**) | ARMA sur $r_t$ | très peu prévisible |
+| Demain, le marché sera-t-il agité ? (**variance**) | GARCH, étudié via $r_t^2$ | à tester dans la partie GARCH |
+
+On regarde $r_t^2$ parce que le carré efface le signe : il ne garde que la **taille** du mouvement.
+
+## ARIMA sur le log-prix
+
+**ARIMA sur le log-prix = ARMA sur le log-rendement.** Comme $r_t = 100\,(\log P_t - \log P_{t-1})$ est, à un facteur 100 près, la différence première du log-prix, un ARMA($p$, $q$) sur $r_t$ est un **ARIMA(**$p$, 1, $q$**)** sur $\log P_t$ ; la constante $\mu$ de l'ARMA correspond à la **dérive** de l'ARIMA. Les prévisions du log-rendement sont ensuite ramenées au cours par $\hat P_t = P_{t-1} \, e^{\hat r_t / 100}$.
+
+### ARMA sur les log-rendements
+
+#### ACF et PACF
+
+```{r}
+#| fig-width: 10
+#| fig-height: 4
+par(oma = c(1.5, 0, 0, 0))  # place pour la source
+r <- as.numeric(na.omit(appr$Log_Rendement))  # apprentissage, sans la première valeur manquante
+
+1.96 / sqrt(length(r))  # borne de significativité
+
+par(mfrow = c(1, 2), mar = c(4, 4, 3, 1))
+
+# L'axe vertical est resserré : le retard 0 de l'ACF, égal à 1, sort du cadre
+acf(r, lag.max = 30, ylim = c(-0.1, 0.1),
+    main = "ACF des log-rendements", xlab = "Retard", ylab = "ACF")
+
+pacf(r, lag.max = 30, ylim = c(-0.1, 0.1),
+     main = "PACF des log-rendements", xlab = "Retard", ylab = "PACF")
+
+mtext("Source : Données FTSE 100, Yahoo Finance", side = 1, outer = TRUE, line = 0, adj = 1, cex = 0.8, col = "grey40")
+par(mfrow = c(1, 1))
+```
+
+**Interprétation.** Les autocorrélations sont **très faibles** (moins de 0,06 en valeur absolue) : seuls quelques retards sortent légèrement des bornes (6, 7, 8, 13, 17, 18, 19 et 24). Ni l'ACF ni la PACF ne présente de coupure nette, **aucun ordre** $p$ ou $q$ **ne se dégage** : nous passons donc à une grid search.
+
+#### Grid search
+
+Nous estimons tous les modèles ARMA($p$, $q$) avec $p$ et $q$ allant de 0 à 5, puis nous les comparons avec les critères **AIC** et **BIC** (le plus petit est le meilleur), d'abord sur l'ensemble des modèles, puis uniquement parmi ceux dont les résidus passent le test de blancheur de Ljung-Box aux retards 10 et 15 (aux retards 20 et 30, **aucun modèle ne passe** ce test).
+
+```{r}
+grille_arma  <- data.frame()
+modeles_arma <- list()
+
+for (p in 0:5) {
+  for (q in 0:5) {
+    fit <- arima(r, order = c(p, 0, q), method = "ML",
+                 optim.control = list(maxit = 1000))
+    modeles_arma[[paste(p, q)]] <- fit
+
+    # P-value de Ljung-Box sur les résidus (calculable seulement si h > p + q)
+    lb <- function(h) {
+      if (h <= p + q) return(NA)
+      Box.test(residuals(fit), lag = h, type = "Ljung-Box", fitdf = p + q)$p.value
+    }
+
+    grille_arma <- rbind(grille_arma, data.frame(
+      p = p, q = q, AIC = AIC(fit), BIC = BIC(fit),
+      LB_10 = lb(10), LB_15 = lb(15), LB_20 = lb(20), LB_30 = lb(30)
+    ))
+  }
+}
+```
+
+##### Classement sur tous les modèles
+
+```{r}
+colonnes <- c("p", "q", "AIC", "BIC")
+
+knitr::kable(head(grille_arma[order(grille_arma$AIC), colonnes], 5),
+             row.names = FALSE, digits = 1, caption = "Cinq meilleurs AIC")
+
+knitr::kable(head(grille_arma[order(grille_arma$BIC), colonnes], 5),
+             row.names = FALSE, digits = 1, caption = "Cinq meilleurs BIC")
+```
+
+##### Classement uniquement sur les modèles qui valident LB
+
+```{r}
+blancs <- subset(grille_arma, LB_10 > 0.05 & LB_15 > 0.05)
+
+knitr::kable(blancs[order(blancs$AIC), ], row.names = FALSE,
+             digits = c(0, 0, 1, 1, 3, 3, 3, 3),
+             caption = "Modèles aux résidus blancs jusqu'au retard 15")
+
+knitr::kable(blancs[order(blancs$BIC), ], row.names = FALSE,
+             digits = c(0, 0, 1, 1, 3, 3, 3, 3),
+             caption = "Modèles aux résidus blancs jusqu'au retard 15")
+# Nombre de modèles qui passent à chaque retard
+colSums(grille_arma[, c("LB_10", "LB_15", "LB_20", "LB_30")] > 0.05, na.rm = TRUE)
+```
+
+#### Estimation de l'ARMA(3,4)
+
+```{r}
+fit_34 <- modeles_arma[["3 4"]]
+
+fit_34
+```
+
+#### Tests de blancheur
+
+```{r}
+retards <- c(10, 15, 20, 30)
+
+data.frame(
+  h         = retards,
+  ARMA_34_p = sapply(retards, function(h)
+    Box.test(residuals(fit_34), lag = h, type = "Ljung-Box", fitdf = 7)$p.value)
+)
+```
+
+#### Prévision
+
+```{r}
+r_complet <- as.numeric(na.omit(ftse$Log_Rendement))
+
+# Prévisions à un jour sur le test, sans réestimer les paramètres
+prevoir_arma <- function(modele) {
+  ordre  <- modele$arma[1:2]   # p et q
+  filtre <- arima(r_complet, order = c(ordre[1], 0, ordre[2]), method = "ML",
+                  fixed = coef(modele), transform.pars = FALSE)
+  # prévision = observation - erreur ; test - 1 car r_complet débute à la 2e séance
+  (r_complet - as.numeric(residuals(filtre)))[test - 1]
+}
+
+r_prev_34 <- prevoir_arma(fit_34)
+
+prev_34 <- ftse$Close[test - 1] * exp(r_prev_34 / 100)
+
+head(data.frame(Date = ftse$Date[test], Observe = ftse$Close[test],
+                ARMA_34 = round(prev_34, 1)))
+```
+
+##### Erreurs de prévision
+
+```{r}
+# Erreurs de prévision sur le prix
+perf_34 <- erreurs(ftse$Close[test], prev_34)
+round(perf_34, 3)
+```
+
+##### Graphiques
+
+```{r}
+#| fig-width: 10
+#| fig-height: 7
+par(oma = c(1.5, 0, 0, 0))  # place pour la source
+par(mfrow = c(2, 1), mar = c(3, 4, 3, 1))
+
+# Prix : zoom sur les 60 dernières séances pour distinguer les courbes
+zoom <- tail(seq_along(test), 60)
+plot(ftse$Date[test][zoom], ftse$Close[test][zoom], type = "l", lwd = 2,
+     main = "Cours observé et prévu (60 dernières séances du test)",
+     xlab = "", ylab = "Points")
+lines(ftse$Date[test][zoom], prev_34[zoom], col = "red", lty = 2)
+legend("bottomleft", legend = c("Observé", "ARIMA(3,1,4) sur le log-prix"),
+       col = c("black", "red"), lty = c(1, 2), bty = "n")
+
+# Log-rendements : toute la période de test
+plot(ftse$Date[test], r_complet[test - 1], type = "l", col = "grey50",
+     main = "Log-rendements observés et prévus (période de test)",
+     xlab = "", ylab = "Log-rendement (%)")
+lines(ftse$Date[test], r_prev_34, col = "red", lwd = 2)
+legend("topleft", legend = c("Observé", "ARMA(3,4)"),
+       col = c("grey50", "red"), lty = 1, bty = "n")
+
+mtext("Source : Données FTSE 100, Yahoo Finance", side = 1, outer = TRUE, line = 0, adj = 1, cex = 0.8, col = "grey40")
+par(mfrow = c(1, 1))
+```
+
+##### Comparaison avec la marche aléatoire
+
+**Rappel : test de Diebold-Mariano.** Il indique si deux prévisions ont des précisions **significativement différentes**. On compare, jour par jour, leurs erreurs au carré : $d_t = e_{\text{ARMA},t}^2 - e_{\text{MA},t}^2$, où MA désigne la marche aléatoire.
+
+- $H_0$ : $E[d_t] = 0$, les deux prévisions ont la même précision.
+- $H_1$ : $E[d_t] \neq 0$, leurs précisions diffèrent.
+
+La statistique rapporte la moyenne $\bar d$ à son écart-type estimé. Nous rejetons $H_0$ si la p-value est inférieure à 0,05 ; dans ce cas, $\bar d < 0$ signifie que l'ARMA est meilleur.
+
+```{r}
+knitr::kable(rbind(`Marche aléatoire` = perf_ma,
+                   `ARMA(3,4)`        = perf_34),
+             digits = 3, caption = "Erreurs de prévision sur le test")
+
+# Diebold-Mariano contre la marche aléatoire
+e_ma <- ftse$Close[test] - prev_ma
+
+forecast::dm.test(ftse$Close[test] - prev_34, e_ma, h = 1, power = 2)$p.value
+```
+
+### AR faible ?
+
+## Export des prévisions
+
+Le fichier `données/previsions.csv` (créé dans `exploration.qmd`) a été importé au début de ce fichier. Le fichier est relu juste avant d'être modifié ; la colonne de ce modèle y est ajoutée, ou remplacée si elle existe déjà, puis le fichier est réexporté. `comparaison.qmd` relit ce fichier.
+
+```{r}
+# Log-rendement prévu
+
+# Relecture juste avant la modification : seules les colonnes de ce modèle changent,
+# même si l'objet `previsions` en mémoire date d'une exécution précédente
+previsions <- read_csv(fichier_prev, show_col_types = FALSE)
+
+previsions[["ARMA(3,4)"]] <- r_prev_34
+
+write_csv(previsions, fichier_prev)
+```

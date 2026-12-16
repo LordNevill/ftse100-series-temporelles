@@ -1,0 +1,413 @@
+---
+title: "FARIMA"
+subtitle: "Séries temporelles avancées – Projet FTSE 100"
+author: ""
+date: today
+lang: fr
+format:
+  html:
+    toc: true
+    number-sections: false
+    code-fold: false
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+```{r}
+#| label: setup
+#| include: false
+library(readr)
+library(dplyr)
+library(timeDate)  # jours fériés de la place de Londres
+library(tseries)   # tests de stationnarité (ADF, KPSS)
+library(rugarch)   # modèles GARCH
+library(fracdiff)  # mémoire longue (FARIMA)
+
+# Données produites par pretraitement.qmd
+dossier <- Find(dir.exists, c("code/données", "projet/code/données", "données"))
+donnees <- read_csv(file.path(dossier, "ftse100_pretraite.csv"), show_col_types = FALSE)
+
+ftse <- donnees |>
+  select(Date, Close) |>
+  mutate(
+    Log_Prix      = log(Close),
+    Rendement     = (Close - lag(Close)) / lag(Close),
+    Log_Rendement = 100 * (Log_Prix - lag(Log_Prix))
+  )
+
+# Découpe apprentissage et test
+h_test <- 250
+n      <- nrow(ftse)
+train  <- 1:(n - h_test)        # positions des lignes d'apprentissage
+test   <- (n - h_test + 1):n    # positions des 250 dernières lignes
+appr   <- ftse[train, ]         # échantillon d'apprentissage
+
+# Repris de garch.qmd
+# P-value du test portmanteau robuste jusqu'au retard h
+q_robuste <- function(x, h) {
+  x <- x - mean(x)
+  n <- length(x)
+  rho <- tau <- numeric(h)
+  for (k in 1:h) {
+    a <- x[(k + 1):n]                        # x_t
+    b <- x[1:(n - k)]                        # x_(t-k)
+    rho[k] <- sum(a * b) / sum(x^2)          # autocorrélation
+    tau[k] <- mean(a^2 * b^2) / mean(x^2)^2  # correction de variance
+  }
+  Q <- n * sum(rho^2 / tau)
+  1 - pchisq(Q, df = h)
+}
+
+# Prévisions de tous les modèles (une colonne par modèle) : importées ici, complétées en fin de fichier
+fichier_prev <- file.path(dossier, "previsions.csv")   # créé par exploration.qmd
+stopifnot("previsions.csv est introuvable : rendre d'abord exploration.qmd" = file.exists(fichier_prev))
+previsions <- read_csv(fichier_prev, show_col_types = FALSE)
+stopifnot(identical(previsions$Date, ftse$Date[test]))
+```
+
+### FARIMA
+
+Comme les autres modèles, cette partie porte sur le seul **échantillon d'apprentissage** (4 017 log-rendements).
+
+**Pourquoi ?** L'autocorrélation des log-rendements au carré décroît lentement : la volatilité pourrait avoir une **mémoire longue**. Nous comparons deux mesures de l'ampleur des mouvements : $r_t^2$, la série utilisée pour identifier le GARCH, et $|r_t|$, moins sensible aux valeurs extrêmes.
+
+#### L'ordre logique
+
+1.  **ADF et KPSS** sur la série brute : \$d\$ n'est-il ni 0 ni 1 ?
+
+2.  **GPH** : quelle valeur approximative ?
+
+3.  **FARIMA** : on estime \$d\$ avec les ordres \$p\$ et \$q\$.
+
+4.  **Résidus** : le modèle a-t-il capté la dépendance ?
+
+**Rappel.** Un FARIMA($p$, $d$, $q$) autorise un ordre de différenciation $d$ non entier :
+
+$$
+\Phi(L) \, (1 - L)^d \, (X_t - \mu) = \Theta(L) \, \varepsilon_t
+$$
+
+Pour $0 < d < 0{,}5$, la série est stationnaire mais à mémoire longue : son autocorrélation décroît lentement, comme $h^{2d - 1}$, au lieu de décroître géométriquement comme pour un ARMA.
+
+#### Comparaison des deux séries
+
+```{r}
+#| fig-width: 10
+#| fig-height: 6
+par(oma = c(1.5, 0, 0, 0))  # place pour la source
+r <- as.numeric(na.omit(appr$Log_Rendement))  # apprentissage, sans la première valeur manquante
+
+r_pct   <- r           # log-rendements (déjà en %)
+r2_pct  <- r_pct^2     # au carré
+abs_pct <- abs(r_pct)  # en valeur absolue
+
+par(mfrow = c(2, 1), mar = c(3, 4, 3, 1))
+
+plot(appr$Date[-1], r2_pct, type = "l",
+     main = "Log-rendements au carré", xlab = "", ylab = "r²")
+
+plot(appr$Date[-1], abs_pct, type = "l",
+     main = "Log-rendements en valeur absolue", xlab = "", ylab = "|r|")
+
+mtext("Source : Données FTSE 100, Yahoo Finance", side = 1, outer = TRUE, line = 0, adj = 1, cex = 0.8, col = "grey40")
+par(mfrow = c(1, 1))
+```
+
+**Lecture.** Les deux séries signalent les mêmes périodes agitées. Le carré amplifie fortement les journées extrêmes, qui écrasent le reste de la série (mars 2020) ; en valeur absolue, les autres périodes de volatilité restent visibles.
+
+#### Mise en évidence de la mémoire longue
+
+Pour chaque série, nous traçons l'ACF avec une courbe en puissance $C / h^k$, estimons $d$ par la méthode GPH (régression sur le périodogramme) avec trois largeurs de bande, puis appliquons les tests ADF et KPSS.
+
+| Test | H0 | H1 formelle | H1 en pratique |
+|------------------|------------------|------------------|------------------|
+| ADF | racine unitaire, $d = 1$ | $d = 0$ (stationnaire, éventuellement autour d'une tendance) | réagit aussi à des $d < 1$ fractionnaires |
+| KPSS | stationnaire à mémoire courte, $d = 0$ | $d = 1$ (composante de racine unitaire) | réagit aussi à des $d > 0$ fractionnaires |
+
+```{r}
+#| fig-width: 10
+#| fig-height: 4
+par(oma = c(1.5, 0, 0, 0))  # place pour la source
+# ACF sans bandes (ci = 0), avec une courbe C / h^k ajustée hors retard 0
+tracer_acf <- function(x, titre) {
+  h      <- 1:200
+  rho    <- acf(x, lag.max = 200, plot = FALSE)$acf[-1]
+  courbe <- nls(rho ~ C / h^k, start = list(C = 0.4, k = 0.4))
+  acf(x, lag.max = 200, ci = 0, ylim = c(-0.05, 0.4),
+      main = titre, xlab = "Retard", ylab = "ACF")
+  lines(h, predict(courbe), col = "blue", lwd = 2)
+  coef(courbe)
+}
+
+par(mfrow = c(1, 2), mar = c(4, 4, 3, 1))
+courbe_carre <- tracer_acf(r2_pct,  "ACF des carrés")
+courbe_abs   <- tracer_acf(abs_pct, "ACF des valeurs absolues")
+mtext("Source : Données FTSE 100, Yahoo Finance", side = 1, outer = TRUE, line = 0, adj = 1, cex = 0.8, col = "grey40")
+par(mfrow = c(1, 1))
+
+round(rbind(carre = courbe_carre, absolue = courbe_abs), 2)
+
+bandes <- c(0.5, 0.6, 0.7)  # nombre de fréquences utilisées : n^bande
+
+data.frame(
+  bande       = bandes,
+  d_carre     = sapply(bandes, function(b) fdGPH(r2_pct,  bandw.exp = b)$d),
+  d_absolue   = sapply(bandes, function(b) fdGPH(abs_pct, bandw.exp = b)$d)
+)
+
+# H0 de l'ADF : racine unitaire ; H0 du KPSS : stationnarité
+sapply(list(carre = r2_pct, absolue = abs_pct), function(x)
+  c(ADF_p  = adf.test(x)$p.value,
+    KPSS_p = kpss.test(x, null = "Level")$p.value))
+```
+
+**Lecture de l'ACF.** Quelques autocorrélations des carrés sont négatives aux retards éloignés. C'est possible parce qu'une autocorrélation ne compare pas les valeurs elles-mêmes, mais leurs **écarts à la moyenne**. Ces écarts peuvent être négatifs même quand toutes les valeurs sont positives.
+
+- **Autocorrélation positive** : un jour plus agité que la moyenne est suivi, $h$ jours plus tard, d'un jour plus agité que la moyenne.
+- **Autocorrélation négative** : un jour plus agité que la moyenne est suivi d'un jour plus calme que la moyenne.
+- **Autocorrélation nulle** : un jour plus agité que la moyenne n'apprend rien sur le jour $h$ jours plus tard, qui a autant de chances d'être plus agité que plus calme que la moyenne.
+
+```{r}
+# Autocorrélations négatives sur les 200 premiers retards
+borne <- 1.96 / sqrt(length(r))   # borne usuelle de significativité
+
+sapply(list(carre = r2_pct, absolue = abs_pct), function(x) {
+  a <- acf(x, lag.max = 200, plot = FALSE)$acf[-1]
+  c(retards_negatifs = sum(a < 0),   # sur 200
+    premier_negatif  = which(a < 0)[1],
+    minimum          = min(a),
+    borne            = borne)
+})
+```
+
+Les valeurs négatives n'apparaissent qu'aux retards très éloignés (à partir du retard 112 pour les carrés), et sont minuscules : au plus $-0{,}011$, contre une borne de $\pm 0{,}031$. La corrélation y est proche de zéro et ces valeurs relèvent du **bruit d'estimation** ; aux retards 1 à 100, toutes les autocorrélations sont positives. Pour les valeurs absolues, une seule est négative.
+
+**Résultats :**
+
+|                | $r_t^2$               | $\lvert r_t \rvert$   |
+|----------------|-----------------------|-----------------------|
+| Courbe ajustée | $0{,}33 / h^{0{,}57}$ | $0{,}40 / h^{0{,}45}$ |
+| $\hat d$ (GPH) | 0,20 à 0,52           | 0,28 à 0,44           |
+| ADF (p-value)  | \< 0,01               | \< 0,01               |
+| KPSS (p-value) | \> 0,1                | \< 0,01               |
+
+La décroissance lente apparaît dans les deux cas. L'estimation de $d$ est plus stable pour $|r_t|$, qui présente aussi le double rejet ADF et KPSS, typique d'un ordre d'intégration fractionnaire. Quand les deux rejettent, on conclut que \$d\$ se situe plausiblement **entre les deux**.(0 et 1).
+
+**Les quatre cas possibles**
+
+| ADF | KPSS | Lecture |
+|------------------------|------------------------|------------------------|
+| rejette | ne rejette pas | stationnaire, mémoire courte (nos **log-rendements**) |
+| ne rejette pas | rejette | racine unitaire (notre **log-prix**) |
+| **rejette** | **rejette** | ni l'un ni l'autre : **mémoire longue possible** (nos $\lvert r_t \rvert$) |
+| ne rejette pas | ne rejette pas | les données ne permettent pas de trancher |
+
+**Choix de la série.** Nous modélisons $|r_t|$ : son autocorrélation décroît plus régulièrement, l'estimation de $d$ y est plus stable et les deux tests rejettent leur hypothèse nulle.
+
+**Phrase à l'oral :** La mémoire longue est plus nette sur la valeur absolue des log-rendements que sur leurs carrés : c'est donc elle que nous modélisons par un FARIMA.
+
+#### Choix de $p$ et $q$
+
+```{r}
+x_f <- abs_pct - mean(abs_pct)  # série centrée
+
+grille_f  <- data.frame()
+modeles_f <- list()
+
+for (p in 0:5) {
+  for (q in 0:5) {
+    fit <- fracdiff(x_f, nar = p, nma = q)  # d est estimé avec les AR et MA
+    modeles_f[[paste(p, q)]] <- fit
+
+    grille_f <- rbind(grille_f, data.frame(
+      p = p, q = q, d = fit$d,
+      AIC = AIC(fit), BIC = BIC(fit),
+      # FALSE : écarts-types non calculables, estimation peu fiable
+      ecarts_types_ok = length(fit$stderror.dpq) > 0 &&
+                        !anyNA(fit$stderror.dpq)
+    ))
+  }
+}
+
+grille_f[order(grille_f$BIC), ]
+```
+
+**Résultat :** parmi les modèles dont les écarts-types sont calculables, le BIC retient un **FARIMA(2,** $d$, 0) (le (2, $d$, 0) est en tête du tableau). L'AIC préfère des modèles plus grands, comme le (4, $d$, 4) parmi les estimations fiables, avec un $d$ voisin (0,39) mais six coefficients de plus. Nous retenons le plus parcimonieux.
+
+**Phrase à l'oral :** $d$ prend en charge la mémoire longue, les ordres $p$ et $q$ ne décrivent que le court terme. Nous avons exploré jusqu'à 5, et le BIC retient (2, $d$, 0) quelle que soit la limite entre 2 et 5.
+
+#### Estimation et validation du FARIMA(2, d, 0)
+
+```{r}
+fit_abs <- modeles_f[["2 0"]]
+summary(fit_abs)
+
+e <- as.numeric(residuals(fit_abs))
+retards <- c(5, 10, 20, 30)
+
+# fitdf = 3 : d et deux coefficients AR
+data.frame(
+  h            = retards,
+  Box_Pierce_p = sapply(retards, function(h)
+    Box.test(e, lag = h, type = "Box-Pierce", fitdf = 3)$p.value),
+  Robuste_p    = sapply(retards, function(h) q_robuste(e, h))
+)
+```
+
+```{r}
+#| fig-width: 10
+#| fig-height: 4
+par(oma = c(1.5, 0, 0, 0))  # place pour la source
+acf(e, lag.max = 30, ylim = c(-0.1, 0.3),
+    main = "ACF des résidus du FARIMA(2, d, 0)",
+    xlab = "Retard", ylab = "ACF")
+mtext("Source : Données FTSE 100, Yahoo Finance", side = 1, outer = TRUE, line = 0, adj = 1, cex = 0.8, col = "grey40")
+```
+
+#### Prévision sur le test
+
+Le FARIMA prévoit $\lvert r_t \rvert$, l'**ampleur** du mouvement du lendemain. Les paramètres restent ceux estimés sur l'apprentissage ; chaque jour du test, la prévision est calculée à partir des valeurs jusqu'à la veille : c'est la valeur observée moins le résidu du modèle. Pour comparer le FARIMA aux GARCH, nous convertissons cette ampleur en écart-type avec le rapport $\hat\sigma / \widehat{E|r|}$ mesuré sur l'apprentissage.
+
+```{r}
+# Repris de garch.qmd : GARCH(1,1) à loi de Student asymétrique, pour comparer
+spec_11s <- ugarchspec(
+  variance.model     = list(model = "sGARCH", garchOrder = c(1, 1)),
+  mean.model         = list(armaOrder = c(0, 0), include.mean = FALSE),
+  distribution.model = "sstd"
+)
+fit_11s <- ugarchfit(spec_11s, data = r_pct, solver = "hybrid")
+
+rdt    <- ftse$Log_Rendement         # log-rendements en %, alignés sur les lignes de ftse
+r_test <- rdt[test]
+dates  <- ftse$Date[test]
+var_20 <- sapply(test, function(t) mean(rdt[(t - 20):(t - 1)]^2))   # référence
+```
+
+```{r}
+# Valeurs absolues de toute la série (apprentissage et test), en %
+abs_tout <- abs(as.numeric(na.omit(rdt)))
+mu_abs   <- mean(abs_pct)   # moyenne de l'apprentissage, utilisée pour centrer la série
+
+# Résidus du FARIMA(2, d, 0) à paramètres figés : Phi(B) (1 - B)^d (x - mu)
+d_f       <- fit_abs$d
+phi_f     <- fit_abs$ar
+diff_frac <- diffseries(abs_tout - mu_abs, d_f)   # (1 - B)^d appliqué à toute la série
+n_tout    <- length(diff_frac)
+retard    <- function(v, k) c(rep(NA, k), v[1:(n_tout - k)])
+eps       <- diff_frac - phi_f[1] * retard(diff_frac, 1) - phi_f[2] * retard(diff_frac, 2)
+
+# Contrôle : sur l'apprentissage, on retrouve les résidus de fracdiff
+max(abs(eps[10:length(r)] - residuals(fit_abs)[10:length(r)]))
+```
+
+```{r}
+# Prévision de |r_t| = valeur observée - résidu ; test - 1 car la série débute à la 2e séance
+prevu_abs <- (abs_tout - eps)[test - 1]
+
+# Conversion en écart-type : rapport sigma / E|r| estimé sur l'apprentissage
+rapport <- sqrt(mean(r_pct^2)) / mean(abs_pct)   # 1,25 sous une loi normale
+vol_f   <- rapport * prevu_abs
+
+# Le même rapport sur le test, à titre de comparaison
+round(c(apprentissage = rapport,
+        test          = sqrt(mean(r_test^2)) / mean(abs(r_test))), 2)
+```
+
+```{r}
+# GARCH(1,1) à loi de Student asymétrique, paramètres figés
+spec_fixe <- spec_11s
+setfixed(spec_fixe) <- as.list(coef(fit_11s))
+filtre    <- ugarchfilter(spec_fixe, data = as.numeric(na.omit(rdt)), n.old = length(train) - 1)
+vol_s     <- as.numeric(sigma(filtre))[test - 1]
+```
+
+```{r}
+#| fig-width: 12
+#| fig-height: 4.5
+par(oma = c(1.5, 0, 0, 0))  # place pour la source
+par(mfrow = c(1, 2), mar = c(4, 4, 3, 1))
+
+# Gauche : ampleur prévue contre ampleur observée
+plot(dates, abs(r_test), type = "h", col = "grey60",
+     main = "Ampleur |r| : prévue et observée", xlab = "", ylab = "%")
+lines(dates, prevu_abs, col = "red", lwd = 2)
+legend("topright", legend = c("Observé |r|", "FARIMA"),
+       col = c("grey60", "red"), lty = 1, lwd = c(1, 2), bty = "n", cex = 0.85)
+
+# Droite : volatilité prévue par les trois méthodes, contre l'ampleur observée
+plot(dates, abs(r_test), type = "h", col = "grey60",
+     main = "Volatilité prévue", xlab = "", ylab = "%")
+lines(dates, sqrt(var_20), col = "blue", lty = 2, lwd = 1.5)
+lines(dates, vol_s, col = "darkgreen", lwd = 2)
+lines(dates, vol_f, col = "red", lwd = 2)
+legend("topright", legend = c("Observé |r|", "Variance 20 jours", "GARCH(1,1)", "FARIMA"),
+       col = c("grey60", "blue", "darkgreen", "red"), lty = c(1, 2, 1, 1), lwd = c(1, 1.5, 2, 2),
+       bty = "n", cex = 0.85)
+
+mtext("Source : Données FTSE 100, Yahoo Finance", side = 1, outer = TRUE, line = 0, adj = 1, cex = 0.8, col = "grey40")
+par(mfrow = c(1, 1))
+```
+
+**Lecture.** Les deux courbes rouges sont la **même prévision** : à gauche, l'ampleur $\widehat{\lvert r_t \rvert}$ ; à droite, convertie en écart-type, $\hat\sigma_t = 1{,}45 \times \widehat{\lvert r_t \rvert}$, pour être comparable aux GARCH, dont la sortie est un écart-type. Le facteur est mesuré sur l'apprentissage : c'est le rapport entre l'écart-type des rendements et leur valeur absolue moyenne (1,25 pour une loi normale). Il est un peu plus faible sur le test (1,34), de sorte que le facteur surestime légèrement l'écart-type du FARIMA.
+
+```{r}
+qlike <- function(s2) log(s2) + r_test^2 / s2
+
+modeles <- c("Variance 20 jours", "GARCH(1,1) Student asym.", "FARIMA sur |r|")
+vars    <- list(var_20, vol_s^2, vol_f^2)
+fmt_p   <- function(p) ifelse(p < 0.001, "< 0.001", sprintf("%.3f", p))
+
+comparaison <- rbind(
+  "QLIKE (période de test)" = sprintf("%.4f", sapply(vars, function(v) mean(qlike(v)))),
+  "MSE (période de test)"   = sprintf("%.4f", sapply(vars, function(v) mean((r_test^2 - v)^2))),
+  "Diebold-Mariano contre la variance sur 20 jours (p-value)" =
+    c("—", fmt_p(sapply(vars[-1], function(v) t.test(qlike(v) - qlike(var_20))$p.value))),
+  "Diebold-Mariano contre le GARCH(1,1) (p-value)" =
+    c("—", "—", fmt_p(t.test(qlike(vars[[3]]) - qlike(vars[[2]]))$p.value))
+)
+colnames(comparaison) <- modeles
+knitr::kable(comparaison, align = "r")
+
+# Corrélation entre les volatilités prévues du FARIMA et du GARCH
+cor(vol_f, vol_s)
+
+# Erreur sur l'ampleur |r| elle-même : RMSE (en %)
+c(FARIMA                   = sqrt(mean((abs(r_test) - prevu_abs)^2)),
+  `moyenne de l'apprentissage` = sqrt(mean((abs(r_test) - mu_abs)^2)),
+  `|r| de la veille`       = sqrt(mean((abs(r_test) - abs(rdt[test - 1]))^2)))
+```
+
+**Résultats :**
+
+- **Le FARIMA se comporte comme le GARCH** : sa volatilité prévue est très proche de celle du GARCH(1,1) (corrélation de 0,96), et aucune différence n'est significative (p-values de Diebold-Mariano de 0,49 contre le GARCH(1,1) et de 0,43 contre la variance sur 20 jours).
+- **Pour l'ampleur elle-même**, son RMSE (0,49) est meilleur que celui d'une moyenne constante (0,52) et nettement meilleur que celui du $\lvert r_t \rvert$ de la veille (0,64).
+- **La conversion en écart-type** repose sur un rapport mesuré sur l'apprentissage (1,45) : c'est une hypothèse supplémentaire par rapport aux GARCH.
+
+#### Conclusion
+
+- **Mise en évidence** : l'ACF de la volatilité décroît très lentement. Pour $|r_t|$, l'estimation GPH situe $d$ entre 0,28 et 0,44, et l'ADF comme le KPSS rejettent leur hypothèse nulle : $d$ ne serait ni 0 ni 1.
+- **Modèle** : le BIC retient un **FARIMA(2,** $d$, 0), avec $\hat d \approx 0{,}38$, donc une **mémoire longue stationnaire** : un choc de volatilité pèse longtemps, mais finit par s'estomper.
+- **Résidus** : les autocorrélations passent d'environ 0,26 à moins de 0,06. Box-Pierce ne rejette pas au retard 5, est à la limite au retard 10 et rejette aux retards 20 et 30 ; le test robuste ne rejette à aucun retard.
+- **Prévision** : sur le test, la volatilité prévue par le FARIMA est très proche de celle du GARCH(1,1) (corrélation de 0,96) et la différence n'est pas significative (p-value de Diebold-Mariano de 0,49) : la mémoire longue ne permet pas de mieux prévoir la volatilité que le GARCH.
+
+**Phrase pour l'oral :** « Le test classique rejette la blancheur des résidus aux retards 20 et 30, mais le test robuste ne la rejette jamais : les résidus sont non corrélés sans être indépendants, ce qui correspond à un FARIMA à bruit faible. »
+
+**En résumé**, le FARIMA capte l'essentiel de la persistance de la volatilité et ses résidus sont compatibles avec un bruit blanc faible. Un reste de dépendance aux horizons longs ne peut toutefois pas être exclu, et une partie de la mémoire longue pourrait venir de ruptures, comme en 2020.
+
+## Export des prévisions
+
+Le fichier `données/previsions.csv` (créé dans `exploration.qmd`) a été importé au début de ce fichier. Le fichier est relu juste avant d'être modifié ; la colonne de ce modèle y est ajoutée, ou remplacée si elle existe déjà, puis le fichier est réexporté. `comparaison.qmd` relit ce fichier.
+
+```{r}
+# Volatilité prévue (écart-type en %)
+
+# Relecture juste avant la modification : seules les colonnes de ce modèle changent,
+# même si l'objet `previsions` en mémoire date d'une exécution précédente
+previsions <- read_csv(fichier_prev, show_col_types = FALSE)
+
+previsions[["FARIMA"]] <- vol_f
+
+write_csv(previsions, fichier_prev)
+```

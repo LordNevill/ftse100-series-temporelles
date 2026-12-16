@@ -1,0 +1,1293 @@
+---
+title: "Modélisation univariée du cours de clôture du FTSE 100"
+subtitle: "Application stricte de la méthodologie de Box et Jenkins : identification, estimation, validation, prévision"
+author: ""
+date: today
+lang: fr
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+    code-fold: true
+    code-summary: "Code"
+    code-tools: true
+    embed-resources: true
+    fig-align: center
+execute:
+  warning: false
+  message: false
+---
+
+```{r}
+#| label: setup
+#| include: false
+suppressPackageStartupMessages({
+  library(readr)       # import
+  library(dplyr)       # manipulation
+  library(forecast)    # Arima, AICc, Diebold-Mariano
+  library(tseries)     # Jarque-Bera
+  library(urca)        # ADF, DF-GLS, PP, KPSS, Zivot-Andrews
+  library(lmtest)      # tests de Wald
+  library(sandwich)    # variances robustes (White, Newey-West)
+  library(FinTS)       # test ARCH-LM
+  library(fracdiff)    # estimateur GPH de l'ordre d'intégration
+  library(rugarch)     # EGARCH, GJR, prévisions glissantes
+  library(knitr)
+})
+set.seed(42)
+options(knitr.kable.NA = "—")
+
+# --- Données : fichier produit par pretraitement.qmd ------------------------
+fichier <- Find(file.exists, c("donnees/ftse100_pretraite.csv",
+                               "code/donnees/ftse100_pretraite.csv"))
+donnees <- read_csv(fichier, show_col_types = FALSE) |>
+  select(Date, Close) |>
+  arrange(Date)
+
+n      <- nrow(donnees)
+h_test <- 250
+train  <- 1:(n - h_test)          # séances d'apprentissage
+test   <- (n - h_test + 1):n      # 250 dernières séances
+
+y_all <- log(donnees$Close)                 # log-prix
+r_all <- c(NA, 100 * diff(y_all))           # log-rendement en %, r_all[t] = 100 (y_t - y_{t-1})
+
+y       <- y_all[train]                     # log-prix d'apprentissage
+P       <- donnees$Close[train]
+dates_y <- donnees$Date[train]
+r       <- r_all[train][-1]                 # log-rendements d'apprentissage (4 017)
+dates_r <- dates_y[-1]
+
+# --- Outils de mise en forme ------------------------------------------------
+f <- function(x, d = 2) formatC(x, format = "f", digits = d, decimal.mark = ",", big.mark = " ")
+fp <- function(p) ifelse(is.na(p), "—", ifelse(p < 0.001, "< 0,001", f(p, 3)))
+tab <- function(x, ...) kable(x, format.args = list(decimal.mark = ",", big.mark = " "), ...)
+source_fig <- function() mtext("Source : FTSE 100 (Yahoo Finance), calculs des auteurs",
+                               side = 1, outer = TRUE, line = 0, adj = 1, cex = 0.75, col = "grey40")
+
+# --- Tests réutilisés --------------------------------------------------------
+# Portmanteau robuste à l'hétéroscédasticité conditionnelle (Lobato, Nankervis et Savin, 2001) :
+# chaque autocorrélation est réduite par sa variance sous l'hypothèse de bruit blanc faible.
+lb_robuste <- function(x, h, fitdf = 0) {
+  x <- x - mean(x); N <- length(x)
+  rho <- tau <- numeric(h)
+  for (k in 1:h) {
+    a <- x[(k + 1):N]; b <- x[1:(N - k)]
+    rho[k] <- sum(a * b) / sum(x^2)
+    tau[k] <- mean(a^2 * b^2) / mean(x^2)^2
+  }
+  1 - pchisq(N * sum(rho^2 / tau), df = h - fitdf)
+}
+
+# Écart-type robuste de chaque autocorrélation (bandes de confiance robustes)
+sd_acf_robuste <- function(x, h) {
+  x <- x - mean(x); N <- length(x)
+  sapply(1:h, function(k) sqrt(sum(x[(k + 1):N]^2 * x[1:(N - k)]^2)) / sum(x^2))
+}
+
+# Ratio de variance de Lo et MacKinlay (1988), statistique robuste z*(q)
+ratio_variance <- function(x, q) {
+  T <- length(x); mu <- mean(x)
+  s1 <- sum((x - mu)^2) / (T - 1)
+  xq <- stats::filter(x, rep(1, q), sides = 1)[q:T]
+  sq <- sum((xq - q * mu)^2) / (q * (T - q + 1) * (1 - q / T))
+  VR <- sq / s1
+  delta <- sapply(1:(q - 1), function(j)
+    sum((x[(j + 1):T] - mu)^2 * (x[1:(T - j)] - mu)^2) / sum((x - mu)^2)^2)
+  theta <- sum((2 * (q - 1:(q - 1)) / q)^2 * delta)
+  z <- (VR - 1) / sqrt(theta)
+  c(q = q, VR = VR, z = z, p = 2 * (1 - pnorm(abs(z))))
+}
+```
+
+::: {.callout-note appearance="simple"}
+## Résumé
+
+```{r}
+#| label: resume-calculs
+#| include: false
+# Calculs repris dans le résumé ; ils sont refaits et commentés dans le corps du document.
+lb_rw_20   <- Box.test(r, lag = 20, type = "Ljung-Box")$p.value
+lbr_rw_20  <- lb_robuste(r, 20)
+```
+
+- **Série.** Cours de clôture du FTSE 100, `r format(n, big.mark = " ")` séances du `r format(min(donnees$Date), "%d/%m/%Y")` au `r format(max(donnees$Date), "%d/%m/%Y")`. Les `r h_test` dernières séances sont réservées au test et ne servent à **aucun** choix de modèle.
+- **Identification.** Le log-prix est intégré d'ordre 1. Les tests de racine unitaire ne sont pas unanimes ; nous détaillons ce désaccord et retenons $d = 1$, en gardant le modèle à tendance déterministe comme rival. Les log-rendements n'ont aucune autocorrélation significative une fois l'hétéroscédasticité prise en compte.
+- **Estimation.** Le BIC retient l'**ARIMA(0,1,0)**, c'est-à-dire la marche aléatoire. Les modèles plus riches que préfère l'AIC (par exemple l'ARIMA(3,1,4) du projet) ont des racines AR et MA qui se compensent presque : ils sont sur-paramétrés.
+- **Inférence robuste et mémoire longue.** Avec la variance des ARMA faibles (Francq et Zakoïan), valable sous hétéroscédasticité conditionnelle, les écarts-types des coefficients sont environ 1,6 fois plus grands que les écarts-types usuels, et aucun terme AR ou MA n'est significatif. Le Whittle local détecte une légère **anti-persistance** aux basses fréquences (horizon de plusieurs mois), mais l'ARFIMA estimé ne l'emporte ni au BIC ni en prévision.
+- **Validation.** Les résidus de la marche aléatoire forment un **bruit blanc faible** : non corrélés (test portmanteau robuste : p = `r f(lbr_rw_20, 2)` au retard 20), mais pas indépendants (forte hétéroscédasticité conditionnelle, queues épaisses). Le test de Ljung-Box usuel (p `r fp(lb_rw_20)`) rejette à tort, car il suppose des résidus indépendants. Nous complétons donc le modèle par une variance conditionnelle **EGARCH(1,1) à loi de Student asymétrique**, après quoi les résidus standardisés passent tous les tests.
+- **Modèle retenu.** $\log P_t = \log P_{t-1} + \varepsilon_t$, avec $\varepsilon_t = \sigma_t z_t$ (EGARCH(1,1), $z_t$ de Student asymétrique).
+- **Prévision.** Sur le test, aucun modèle concurrent ne prévoit le cours significativement mieux que la marche aléatoire. Le modèle retenu apporte en revanche des **intervalles de prévision fiables**, ce que la marche aléatoire à variance constante ne fait pas.
+:::
+
+# Cadre et protocole
+
+## La démarche de Box et Jenkins
+
+La méthode de Box et Jenkins (1976) construit un modèle ARIMA($p$, $d$, $q$) par une boucle en quatre étapes. On ne passe à l'étape suivante que si la précédente est concluante ; si la validation échoue, on revient à l'identification.
+
+| Étape | Question | Outils utilisés ici |
+|---|---|---|
+| 1. Identification | Quelle transformation ? Quel ordre $d$ ? Quels ordres $p$ et $q$ plausibles ? | chronogramme, Box-Cox, ADF, DF-GLS, PP, KPSS, Zivot-Andrews, GPH, ACF et PACF à bandes robustes |
+| 2. Estimation | Quels paramètres ? Quel modèle parmi les candidats ? | maximum de vraisemblance exact, AIC, AICc, BIC, racines des polynômes, variance des ARMA faibles, ARFIMA et Whittle local |
+| 3. Validation | Les résidus sont-ils un bruit blanc ? Le modèle est-il trop petit ou trop grand ? | Ljung-Box usuel et robuste, portmanteau de Francq-Roy-Zakoïan, ratio de variance, tests de sur-ajustement, ARCH-LM, Jarque-Bera, stabilité |
+| 4. Prévision | Le modèle prévoit-il mieux que ses concurrents hors échantillon ? | RMSE, Diebold-Mariano, Clark-West, Pesaran-Timmermann, couverture des intervalles (Kupiec, Christoffersen) |
+
+Deux règles encadrent tout le document :
+
+1. **Le test n'est jamais regardé avant l'étape 4.** Les étapes 1 à 3 portent uniquement sur l'apprentissage.
+2. **Parcimonie.** À qualité d'ajustement comparable, le modèle le plus simple l'emporte (principe central de Box et Jenkins).
+
+## Données et notations
+
+```{r}
+#| label: donnees
+data.frame(
+  Échantillon = c("Apprentissage", "Test"),
+  Séances     = c(length(train), length(test)),
+  Début       = format(donnees$Date[c(min(train), min(test))], "%d/%m/%Y"),
+  Fin         = format(donnees$Date[c(max(train), max(test))], "%d/%m/%Y")
+) |> tab(align = "lrrr")
+```
+
+L'unité de temps est la **séance de bourse** : $t - 1$ désigne la séance précédente. Nous notons $P_t$ le cours de clôture, $y_t = \log P_t$ le log-prix et $r_t = 100\,(y_t - y_{t-1})$ le log-rendement en %. Un ARMA($p$, $q$) sur $r_t$ est un ARIMA($p$, 1, $q$) sur $y_t$.
+
+# Étape 1 : identification
+
+## Chronogramme
+
+```{r}
+#| label: fig-chrono
+#| fig-cap: "Cours de clôture, log-prix et log-rendements sur l'apprentissage"
+#| fig-width: 10
+#| fig-height: 7.5
+par(oma = c(1.5, 0, 0, 0), mfrow = c(3, 1), mar = c(2.5, 4.5, 2.5, 1))
+plot(dates_y, P, type = "l", main = "Cours de clôture", xlab = "", ylab = "Points")
+plot(dates_y, y, type = "l", main = "Log-prix", xlab = "", ylab = "log(points)")
+plot(dates_r, r, type = "l", col = "grey30", main = "Log-rendements", xlab = "", ylab = "%")
+abline(h = 0, col = "red", lty = 2)
+source_fig()
+```
+
+Le cours a une **tendance** et des ruptures (2011, 2016, mars 2020). Son niveau moyen change avec le temps : la série n'est pas stationnaire en l'état. Les log-rendements oscillent autour de zéro, mais par **grappes de volatilité** : des périodes agitées (2011, 2020) alternent avec des périodes calmes. Ce dernier point annonce dès maintenant que la variance conditionnelle ne sera pas constante.
+
+## Transformation de la série
+
+Box et Jenkins demandent d'abord de stabiliser la variance par une transformation de Box-Cox, $y^{(\lambda)} = (P^\lambda - 1)/\lambda$, avec $\lambda = 0$ pour le logarithme. Si l'écart-type des variations croît comme $P^{1-\lambda}$, la régression du log de l'écart-type annuel des variations $\Delta P_t$ sur le log du niveau moyen annuel a une pente $b = 1 - \lambda$ (méthode « moyenne-écart-type »).
+
+```{r}
+#| label: boxcox
+annee <- format(dates_y[-1], "%Y")
+moy   <- tapply(P[-1], annee, mean)
+et    <- tapply(diff(P), annee, sd)
+garde <- table(annee) > 100                     # années complètes seulement
+rm_fit <- lm(log(et[garde]) ~ log(moy[garde]))
+b      <- coef(rm_fit)[2]
+ic_b   <- confint(rm_fit)[2, ]
+
+lambda_guerrero <- BoxCox.lambda(ts(P, frequency = 252), method = "guerrero")
+
+data.frame(
+  Mesure = c("Pente b (moyenne-écart-type)", "λ implicite = 1 − b",
+             "IC à 95 % de λ", "λ de Guerrero (1993)"),
+  Valeur = c(f(b), f(1 - b), paste0("[", f(1 - ic_b[2]), " ; ", f(1 - ic_b[1]), "]"), f(lambda_guerrero))
+) |> tab(align = "lr")
+```
+
+```{r}
+#| label: fig-boxcox
+#| fig-cap: "Écart-type annuel des variations quotidiennes contre le niveau moyen annuel"
+#| fig-width: 6
+#| fig-height: 4.5
+par(oma = c(1.5, 0, 0, 0), mar = c(4, 4.5, 1, 1))
+plot(moy[garde], et[garde], log = "xy", pch = 19, xlab = "Niveau moyen annuel (points)",
+     ylab = "Écart-type annuel de ΔP (points)")
+text(moy[garde], et[garde], names(moy)[garde], pos = 3, cex = 0.7)
+abline(rm_fit, col = "red")
+source_fig()
+```
+
+**Lecture.** Sur la période, le niveau varie du simple au double, et l'écart-type des variations **ne croît pas avec le niveau** : la pente est de `r f(b)` et le logarithme ($\lambda = 0$, pente 1) est même `r ifelse(ic_b[2] < 1, "exclu", "admis")` par l'intervalle de confiance. Les fortes variances viennent des **crises** (2011, 2020), pas des niveaux élevés. Une transformation de Box-Cox ne règle donc pas l'hétéroscédasticité : celle-ci est **conditionnelle** et sera traitée à l'étape 3.
+
+**Décision.** Nous retenons tout de même le **logarithme**, pour trois raisons qui ne tiennent pas à la stabilisation de la variance : (i) les prévisions et leurs intervalles restent positifs ; (ii) la différence du log-prix est le rendement, additif dans le temps et interprétable en % ; (iii) les modèles de volatilité (étape 3) sont définis sur les rendements. Sur un horizon d'une séance, ce choix est sans conséquence sur la prévision ponctuelle.
+
+## Ordre d'intégration $d$
+
+### Autocorrélation du log-prix
+
+```{r}
+#| label: fig-acf-prix
+#| fig-cap: "Autocorrélations du log-prix et de sa différence première"
+#| fig-width: 10
+#| fig-height: 3.8
+par(oma = c(1.5, 0, 0, 0), mfrow = c(1, 2), mar = c(4, 4, 3, 1))
+acf(y, lag.max = 100, main = "Log-prix", xlab = "Retard", ylab = "ACF")
+acf(r, lag.max = 100, main = "Log-rendements (y différencié)", xlab = "Retard", ylab = "ACF", ylim = c(-0.1, 0.1))
+source_fig()
+```
+
+L'ACF du log-prix décroît **linéairement et très lentement** : c'est la signature d'une racine unitaire selon Box et Jenkins. Après une différenciation, elle tombe immédiatement à zéro.
+
+### Tests de racine unitaire
+
+Nous appliquons la stratégie séquentielle de Dolado, Jenkinson et Sosvilla-Rivero (1990) au test ADF : on part du modèle le plus général (constante et tendance), le nombre de retards étant choisi par le BIC jusqu'à 30. Nous complétons par trois tests aux propriétés différentes :
+
+- **DF-GLS** (Elliott, Rothenberg et Stock, 1996) : même hypothèse nulle que l'ADF, mais plus puissant ;
+- **Phillips-Perron** : correction non paramétrique de l'autocorrélation et de l'hétéroscédasticité ;
+- **KPSS** : hypothèses **inversées** (H0 : stationnarité autour d'une tendance) ;
+- **Zivot-Andrews** : H0 racine unitaire, H1 stationnarité autour d'une tendance avec **une rupture** de date inconnue (la crise de 2020 en est une candidate évidente).
+
+```{r}
+#| label: tests-racine
+adf_tr <- ur.df(y, type = "trend", lags = 30, selectlags = "BIC")
+k_adf  <- sum(grepl("z.diff.lag", rownames(adf_tr@testreg$coefficients)))
+adf_dr <- ur.df(y, type = "drift", lags = 30, selectlags = "BIC")
+ers    <- ur.ers(y, type = "DF-GLS", model = "trend", lag.max = max(k_adf, 1))
+pp     <- ur.pp(y, type = "Z-tau", model = "trend", lags = "long")
+kp     <- ur.kpss(y, type = "tau", lags = "long")
+za     <- ur.za(y, model = "both", lag = max(k_adf, 1))
+
+tests <- data.frame(
+  Test = c("ADF, tendance (τ3)", "ADF, tendance (Φ3 : γ = 0 et β = 0)", "ADF, constante (τ2)",
+           "DF-GLS, tendance", "Phillips-Perron, tendance", "KPSS, tendance (H0 : stationnaire)",
+           "Zivot-Andrews (rupture)"),
+  Statistique = c(adf_tr@teststat[1], adf_tr@teststat[3], adf_dr@teststat[1],
+                  ers@teststat, pp@teststat, kp@teststat, za@teststat),
+  VC_5 = c(adf_tr@cval[1, 2], adf_tr@cval[3, 2], adf_dr@cval[1, 2],
+           ers@cval[1, 2], pp@cval[1, 2], kp@cval[1, 2], za@cval[2]),
+  VC_1 = c(adf_tr@cval[1, 1], adf_tr@cval[3, 1], adf_dr@cval[1, 1],
+           ers@cval[1, 1], pp@cval[1, 1], kp@cval[1, 4], za@cval[1])
+)
+# Rejet de H0 : statistique sous la valeur critique, sauf pour Φ3 et le KPSS (au-dessus)
+sup <- c(FALSE, TRUE, FALSE, FALSE, FALSE, TRUE, FALSE)
+rej <- function(vc) ifelse(sup, tests$Statistique > vc, tests$Statistique < vc)
+tests$`H0 rejetée à 5 %` <- ifelse(rej(tests$VC_5), "oui", "non")
+tests$`H0 rejetée à 1 %` <- ifelse(rej(tests$VC_1), "oui", "non")
+tab(tests, digits = 3, col.names = c("Test", "Statistique", "Valeur critique 5 %",
+                                     "Valeur critique 1 %", "H0 rejetée à 5 %", "H0 rejetée à 1 %"))
+date_za <- dates_y[za@bpoint]
+```
+
+Retards de l'ADF choisis par le BIC : `r k_adf`. Rupture estimée par Zivot-Andrews : **`r format(date_za, "%d/%m/%Y")`**.
+
+**Les tests ne sont pas unanimes.** Le KPSS rejette nettement la stationnarité autour d'une tendance, ce qui plaide pour $d = 1$. Mais l'ADF avec tendance (à 5 %), le DF-GLS, Phillips-Perron et Zivot-Andrews rejettent la racine unitaire. Un statisticien rigoureux ne peut pas trancher sur un seul test : nous examinons la **robustesse** de ces rejets.
+
+```{r}
+#| label: robustesse-adf
+sens <- sapply(c(0, 1, 5, 10, 15, 20, 30), function(k) ur.df(y, type = "trend", lags = k)@teststat[1])
+names(sens) <- paste(c(0, 1, 5, 10, 15, 20, 30), "retards")
+
+periodes <- list(`2010-2019`    = dates_y <  as.Date("2020-01-01"),
+                 `07/2020-2025` = dates_y >= as.Date("2020-07-01"))
+sous <- t(sapply(periodes, function(s) {
+  a <- ur.df(y[s], type = "trend", lags = 20, selectlags = "BIC")
+  k <- ur.kpss(y[s], type = "tau", lags = "long")
+  c(Séances = sum(s), `ADF τ3` = a@teststat[1], `KPSS` = k@teststat)
+}))
+
+tab(t(sens), digits = 2, caption = "ADF avec tendance selon le nombre de retards (VC 5 % : −3,41 ; 1 % : −3,96)")
+tab(sous, digits = c(0, 2, 3), caption = "Sous-périodes hors crise de 2020 (VC 5 % : ADF −3,41 ; KPSS 0,146)")
+```
+
+```{r}
+#| label: surdiff
+# Diagnostic de sur-différenciation : si y était stationnaire autour d'une tendance,
+# Δy aurait une racine MA unitaire (θ ≈ −1) et une autocorrélation d'ordre 1 proche de −0,5.
+ma1 <- Arima(r, order = c(0, 0, 1), include.mean = TRUE, method = "ML")
+theta <- coef(ma1)["ma1"]; se_theta <- sqrt(diag(ma1$var.coef))["ma1"]
+rho1 <- acf(r, lag.max = 1, plot = FALSE)$acf[2]
+
+# Ordre d'intégration fractionnaire : d_y = 1 + d_r, estimé par GPH sur r
+gph <- t(sapply(c(0.5, 0.6, 0.7), function(bw) {
+  g <- fdGPH(r, bandw.exp = bw)
+  c(`Largeur de bande` = bw, Fréquences = floor(length(r)^bw), `d de r` = g$d,
+    `Écart-type` = g$sd.as, `d du log-prix` = 1 + g$d,
+    `IC 95 % bas` = 1 + g$d - 1.96 * g$sd.as, `IC 95 % haut` = 1 + g$d + 1.96 * g$sd.as)
+}))
+tab(gph, digits = c(1, 0, 3, 3, 3, 3, 3), caption = "Estimation GPH de l'ordre d'intégration du log-prix")
+```
+
+**Arbitrage.** Nous retenons **$d = 1$** pour les raisons suivantes.
+
+1. **Le rejet de l'ADF est fragile.** La statistique est juste au-dessus de la valeur critique à 1 % (`r f(adf_tr@teststat[1])` pour −3,96), comme celle de Phillips-Perron. Elle s'affaiblit quand on ajoute des retards : avec 30 retards (`r f(sens[7])`), l'ADF ne rejette plus la racine unitaire, même à 5 %. Sur la période 2020-2025, il ne la rejette pas au seuil de 1 %. Seul le DF-GLS rejette nettement à 1 % ; c'est le plus puissant de ces tests, mais il partage leur sensibilité aux chocs transitoires (point 3).
+2. **Le KPSS rejette la stationnarité sur toutes les périodes**, y compris hors crise. Le double rejet (ADF et KPSS) sur 2010-2019 est typique d'une racine proche de l'unité que les deux tests ne savent pas classer, pas d'une stationnarité.
+3. **Le Zivot-Andrews rejette à tort quand une rupture existe sous l'hypothèse nulle** (Lee et Strazicich, 2003) : sa loi est calculée sans rupture sous H0. Or la rupture qu'il trouve (`r format(date_za, "%m/%Y")`) est le krach du Covid, un choc ponctuel suivi d'un rebond, que le test confond avec un retour à la tendance. Plus généralement, les tests de type Dickey-Fuller rejettent trop souvent la racine unitaire en présence de valeurs aberrantes ou de chocs transitoires (Franses et Haldrup, 1994), comme les krachs de 2011, 2016 et 2020.
+4. **Aucun signe de sur-différenciation.** Si le log-prix était stationnaire autour d'une tendance, le différencier ferait apparaître une racine MA unitaire : on observerait $\hat\theta_1 \approx -1$ et $\hat\rho(1) \approx -0{,}5$ sur les rendements. On trouve $\hat\theta_1 =$ `r f(theta, 3)` (écart-type `r f(se_theta, 3)`) et $\hat\rho(1) =$ `r f(rho1, 3)` : la différenciation n'a rien détruit.
+5. **L'ordre fractionnaire est proche de 1.** L'estimation GPH situe $d$ entre `r f(min(gph[, 5]))` et `r f(max(gph[, 5]))` selon la bande. La valeur la plus éloignée de 1 suggère un léger retour à la moyenne aux basses fréquences, mais elle dépend fortement de la bande et s'en rapproche à mesure que l'on utilise plus de fréquences. Ce point est approfondi à l'étape 2 (Whittle local et ARFIMA).
+
+Pour ne pas trancher sur la seule foi des tests, **le modèle à tendance déterministe reste un rival** : nous l'estimerons et le confronterons au modèle retenu sur le test (étape 4).
+
+### Faut-il différencier deux fois ?
+
+```{r}
+#| label: d2
+adf_r <- ur.df(r, type = "drift", lags = 30, selectlags = "BIC")
+kp_r  <- ur.kpss(r, type = "mu", lags = "long")
+c(`ADF sur r (τ2)` = adf_r@teststat[1], `VC 1 %` = adf_r@cval[1, 1],
+  `KPSS sur r` = kp_r@teststat, `VC 5 %` = kp_r@cval[1, 2]) |> round(3)
+```
+
+L'ADF rejette massivement la racine unitaire des rendements et le KPSS ne rejette pas leur stationnarité : **$d = 1$ suffit**.
+
+### Faut-il une dérive ?
+
+Dans un ARIMA(0, 1, 0), une constante dans l'équation des rendements est une **dérive** du log-prix. Nous testons $E[r_t] = 0$ avec un écart-type de Newey-West, robuste à l'hétéroscédasticité et à l'autocorrélation.
+
+```{r}
+#| label: derive
+derive <- coeftest(lm(r ~ 1), vcov = NeweyWest(lm(r ~ 1)))
+derive
+```
+
+Le rendement moyen est de `r f(mean(r), 4)` % par séance (environ `r f(252 * mean(r), 1)` % par an), mais il n'est **pas significatif** (p = `r f(derive[1, 4], 2)`) : la volatilité est trop forte pour distinguer cette dérive de zéro sur 16 ans. Nous ne l'incluons pas dans le modèle de référence, mais nous gardons la marche aléatoire avec dérive comme candidat.
+
+## Ordres $p$ et $q$ : ACF et PACF des log-rendements
+
+Les bandes usuelles $\pm 1{,}96/\sqrt{n}$ supposent un bruit blanc **indépendant**. Avec des grappes de volatilité, la variance de $\hat\rho(k)$ est plus grande : elle vaut approximativement $\sum_t x_t^2 x_{t-k}^2 / (\sum_t x_t^2)^2$, avec $x_t = r_t - \bar r$. Nous traçons les deux bandes.
+
+```{r}
+#| label: fig-acf-pacf
+#| fig-cap: "ACF et PACF des log-rendements : bandes usuelles (pointillés) et robustes (rouge)"
+#| fig-width: 10
+#| fig-height: 4
+H <- 30
+rho  <- acf(r, lag.max = H, plot = FALSE)$acf[-1]
+prho <- pacf(r, lag.max = H, plot = FALSE)$acf[, 1, 1]
+b_usuelle <- 1.96 / sqrt(length(r))
+b_robuste <- 1.96 * sd_acf_robuste(r, H)
+
+par(oma = c(1.5, 0, 0, 0), mfrow = c(1, 2), mar = c(4, 4, 3, 1))
+for (v in list(list(rho, "ACF"), list(prho, "PACF"))) {
+  plot(1:H, v[[1]], type = "h", lwd = 2, ylim = c(-0.12, 0.12), main = paste(v[[2]], "des log-rendements"),
+       xlab = "Retard", ylab = v[[2]])
+  abline(h = 0); abline(h = c(-1, 1) * b_usuelle, lty = 2, col = "grey40")
+  lines(1:H, b_robuste, col = "red"); lines(1:H, -b_robuste, col = "red")
+}
+source_fig()
+```
+
+```{r}
+#| label: retards-signif
+list(`Retards hors bandes usuelles` = which(abs(rho) > b_usuelle),
+     `Retards hors bandes robustes` = which(abs(rho) > b_robuste))
+```
+
+**Lecture.** Avec les bandes usuelles, `r sum(abs(rho) > b_usuelle)` retards sur 30 semblent significatifs, sans coupure nette qui désignerait un AR($p$) ou un MA($q$). Avec les bandes robustes, il n'en reste que `r sum(abs(rho) > b_robuste)`, alors que 1,5 dépassement est attendu par pur hasard sur 30 retards au seuil de 5 %. Toutes les autocorrélations sont inférieures à `r f(max(abs(rho)), 3)` en valeur absolue : même significatives, elles n'expliqueraient pas plus de `r f(100 * max(rho^2), 2)` % de la variance du rendement.
+
+**Conclusion de l'identification.** Le modèle suggéré est un **ARIMA(0, 1, 0)** sur le log-prix, sans dérive. Comme l'ACF ne permet pas d'exclure de petites structures ARMA, nous estimons à l'étape suivante une grille complète de modèles, qui serviront de candidats.
+
+# Étape 2 : estimation
+
+## Grille de modèles ARMA($p$, $q$) sur les log-rendements
+
+Tous les ARMA($p$, $q$) avec constante, $0 \le p, q \le 5$, sont estimés par **maximum de vraisemblance exact**. Nous comparons trois critères, à minimiser :
+
+- l'**AIC** et l'**AICc** (sa correction pour petit échantillon) visent la meilleure prévision mais tendent à **sur-paramétrer** ;
+- le **BIC** est **convergent** : si le vrai modèle est dans la grille, il le choisit avec une probabilité qui tend vers 1. Sa pénalité par paramètre est $\log n \approx$ `r f(log(length(r)), 1)`, contre 2 pour l'AIC.
+
+```{r}
+#| label: grille
+grille <- expand.grid(p = 0:5, q = 0:5)
+grille[c("AIC", "AICc", "BIC", "LB20", "LBr20")] <- NA_real_
+modeles <- list()
+for (i in seq_len(nrow(grille))) {
+  p <- grille$p[i]; q <- grille$q[i]
+  fit <- tryCatch(Arima(r, order = c(p, 0, q), include.mean = TRUE, method = "ML"),
+                  error = function(e) NULL)
+  if (is.null(fit)) next
+  modeles[[paste(p, q)]] <- fit
+  grille$AIC[i]  <- fit$aic
+  grille$AICc[i] <- fit$aicc
+  grille$BIC[i]  <- fit$bic
+  grille$LB20[i]  <- Box.test(residuals(fit), lag = 20, type = "Ljung-Box", fitdf = p + q)$p.value
+  grille$LBr20[i] <- lb_robuste(as.numeric(residuals(fit)), 20, fitdf = p + q)
+}
+grille <- grille[!is.na(grille$BIC), ]
+for (crit in c("AIC", "AICc", "BIC")) grille[[paste0("Δ", crit)]] <- grille[[crit]] - min(grille[[crit]])
+
+colonnes <- c("p", "q", "ΔAIC", "ΔAICc", "ΔBIC", "LB20", "LBr20")
+noms <- c("p", "q", "ΔAIC", "ΔAICc", "ΔBIC", "Ljung-Box 20 (p)", "Ljung-Box robuste 20 (p)")
+tab(head(grille[order(grille$BIC), colonnes], 6), digits = c(0, 0, 1, 1, 1, 3, 3), row.names = FALSE,
+    col.names = noms, caption = "Six meilleurs modèles selon le BIC")
+tab(head(grille[order(grille$AICc), colonnes], 6), digits = c(0, 0, 1, 1, 1, 3, 3), row.names = FALSE,
+    col.names = noms, caption = "Six meilleurs modèles selon l'AICc")
+
+meilleur_aicc <- grille[which.min(grille$AICc), c("p", "q")]
+nom_aicc <- paste0("ARIMA(", meilleur_aicc$p, ",1,", meilleur_aicc$q, ")")
+```
+
+```{r}
+#| label: fig-bic
+#| fig-cap: "Écart de BIC au meilleur modèle (0 = meilleur), selon p et q"
+#| fig-width: 6
+#| fig-height: 4.5
+M <- matrix(NA, 6, 6, dimnames = list(p = 0:5, q = 0:5))
+M[cbind(grille$p + 1, grille$q + 1)] <- grille$ΔBIC
+par(oma = c(1.5, 0, 0, 0), mar = c(4, 4, 1, 1))
+image(0:5, 0:5, M, col = hcl.colors(30, "Blues 3", rev = TRUE), xlab = "p (AR)", ylab = "q (MA)")
+text(rep(0:5, 6), rep(0:5, each = 6), round(as.vector(M)), cex = 0.8)
+source_fig()
+```
+
+**Lecture.** Le **BIC** retient sans ambiguïté le modèle **(0, 0)**, soit l'ARIMA(0,1,0) suggéré par l'identification ; l'AR(1) et le MA(1) arrivent ensuite, à environ `r f(min(grille$ΔBIC[grille$p + grille$q == 1]), 0)` points. L'**AICc** préfère l'`r nom_aicc`, qui compte `r meilleur_aicc$p + meilleur_aicc$q + 1` paramètres de moyenne. Avant de départager ces deux réponses, nous examinons la structure des grands modèles.
+
+## Racines des polynômes AR et MA : sur-paramétrage
+
+Un ARMA est **sur-paramétré** quand une racine AR est presque égale à une racine MA : les deux facteurs se simplifient, $(1 - aL)\,r_t \approx (1 - aL)\,\varepsilon_t$, et le modèle se réduit à un ordre inférieur. Ses coefficients deviennent alors mal identifiés (écarts-types gonflés, estimations instables d'un échantillon à l'autre).
+
+```{r}
+#| label: fig-racines
+#| fig-cap: "Inverses des racines AR (croix) et MA (cercles) : les paires superposées se simplifient"
+#| fig-width: 11
+#| fig-height: 4
+a_tracer <- unique(c("2 2", "3 4", paste(meilleur_aicc$p, meilleur_aicc$q)))
+par(oma = c(1.5, 0, 0, 0), mfrow = c(1, length(a_tracer)), mar = c(4, 4, 3, 1))
+for (m in a_tracer) {
+  fit <- modeles[[m]]
+  ar_inv <- if (length(fit$model$phi) && any(fit$model$phi != 0)) 1 / polyroot(c(1, -fit$model$phi)) else NULL
+  ma_inv <- if (length(fit$model$theta) && any(fit$model$theta != 0)) 1 / polyroot(c(1, fit$model$theta)) else NULL
+  plot(NA, xlim = c(-1.1, 1.1), ylim = c(-1.1, 1.1), asp = 1, xlab = "Partie réelle", ylab = "Partie imaginaire",
+       main = paste0("ARMA(", sub(" ", ",", m), ")"))
+  symbols(0, 0, circles = 1, add = TRUE, inches = FALSE, fg = "grey50")
+  points(Re(ar_inv), Im(ar_inv), pch = 4, cex = 1.6, lwd = 2, col = "blue")
+  points(Re(ma_inv), Im(ma_inv), pch = 1, cex = 1.6, lwd = 2, col = "red")
+}
+source_fig()
+```
+
+```{r}
+#| label: racines-table
+paires <- do.call(rbind, lapply(a_tracer, function(m) {
+  fit <- modeles[[m]]
+  ar_inv <- 1 / polyroot(c(1, -fit$model$phi)); ma_inv <- 1 / polyroot(c(1, fit$model$theta))
+  # Pour chaque racine AR, la racine MA la plus proche
+  data.frame(Modèle = paste0("ARMA(", sub(" ", ",", m), ")"),
+             `Racine AR inverse` = format(round(ar_inv, 3)),
+             `Racine MA la plus proche` = format(round(sapply(ar_inv, function(a) ma_inv[which.min(Mod(ma_inv - a))]), 3)),
+             Distance = sapply(ar_inv, function(a) min(Mod(ma_inv - a))), check.names = FALSE)
+}))
+tab(paires, digits = 3, row.names = FALSE)
+```
+
+**Lecture.** Dans chacun de ces modèles, **chaque racine AR a une racine MA quasi identique** (distances de l'ordre de quelques centièmes), et ces racines sont proches du cercle unité. Les parties AR et MA s'annulent presque : le modèle « vrai » sous-jacent est un bruit blanc. Le gain de vraisemblance qui séduit l'AIC vient d'un ajustement de quelques autocorrélations isolées (retards 6, 8, 13…) au prix de `r meilleur_aicc$p + meilleur_aicc$q` coefficients mal identifiés. C'est le cas d'école du **sur-ajustement** que la règle de parcimonie de Box et Jenkins demande d'écarter.
+
+## Inférence robuste : les ARMA faibles
+
+Les écarts-types fournis par le maximum de vraisemblance supposent un bruit **fort** (i.i.d.). Or l'étape 3 montrera que les rendements sont un bruit blanc **faible** : non corrélés, mais dépendants par leur variance. Francq et Zakoïan (1998) ont montré que, pour un ARMA à bruit faible, l'estimateur des moindres carrés (asymptotiquement équivalent au quasi-maximum de vraisemblance gaussien) reste convergent et asymptotiquement normal, mais avec une **variance sandwich** :
+$$
+\sqrt n\,(\hat\theta - \theta_0) \xrightarrow{\;\mathcal L\;} \mathcal N\!\left(0,\; J^{-1} I J^{-1}\right),
+\qquad J = E\!\left[D_t D_t^\top\right],
+\qquad I = \sum_{h=-\infty}^{+\infty} \mathrm{Cov}\!\left(\varepsilon_t D_t,\; \varepsilon_{t-h} D_{t-h}\right),
+\qquad D_t = \frac{\partial \varepsilon_t(\theta_0)}{\partial \theta}.
+$$
+Sous bruit fort, $I = \sigma^2 J$ et l'on retrouve la variance usuelle $\sigma^2 J^{-1}$. Sous bruit faible, $I$ fait intervenir les moments d'ordre 4 du bruit, comme $E[\varepsilon_t^2 \varepsilon_{t-1}^2]$, qui dépassent $\sigma^4$ en présence de grappes de volatilité. Nous estimons $J$ par sa moyenne empirique, les dérivées $D_t$ étant calculées numériquement, et $I$, variance de long terme de $\varepsilon_t D_t$, par un estimateur à noyau spectral quadratique avec préblanchiment VAR(1) (Andrews, 1991 ; Andrews et Monahan, 1992).
+
+```{r}
+#| label: arma-faible
+# Différenciation fractionnaire (1 - L)^d u_t, filtre tronqué au début de l'échantillon, calculée par FFT
+diff_frac <- function(u, d) {
+  if (d == 0) return(u)
+  N <- length(u)
+  pis <- cumprod(c(1, ((1:(N - 1)) - 1 - d) / (1:(N - 1))))     # coefficients du développement binomial
+  M <- 2^ceiling(log2(2 * N))
+  Re(fft(fft(c(u, rep(0, M - N))) * fft(c(pis, rep(0, M - N))), inverse = TRUE))[1:N] / M
+}
+
+# Résidus d'un ARFIMA(p, d, q) centré : phi(L) (1 - L)^d u_t = theta(L) eps_t (ARMA si d = 0).
+# par = (d, phi_1..p, theta_1..q) ; valeurs initiales nulles (moindres carrés conditionnels).
+residus_farima <- function(par, u, p, q, d_libre) {
+  d <- if (d_libre) par[1] else 0
+  phi <- par[d_libre + seq_len(p)]; theta <- par[d_libre + p + seq_len(q)]
+  a <- diff_frac(u, d)
+  if (p > 0) a <- a - as.numeric(stats::filter(c(rep(0, p), a), c(0, phi), sides = 1))[-(1:p)]
+  if (q > 0) a <- as.numeric(stats::filter(a, -theta, method = "recursive"))
+  a
+}
+
+# Estimation par moindres carrés, variances forte (sigma² J^-1) et faible (J^-1 I J^-1)
+ajuster_farima <- function(x, p, q, d_libre, variance = TRUE, h = 1e-5) {
+  mu <- mean(x); u <- x - mu; k <- d_libre + p + q; N <- length(u)
+  par <- numeric(0)
+  if (k > 0) {
+    obj <- function(par) { s <- sum(residus_farima(par, u, p, q, d_libre)^2); if (is.finite(s)) s else 1e300 }
+    borne <- c(if (d_libre) 0.49, rep(0.99, p + q))
+    opts <- lapply(list(rep(0.02, k), rep(-0.02, k)), function(s)
+      optim(s, obj, method = "L-BFGS-B", lower = -borne, upper = borne))
+    par <- opts[[which.min(sapply(opts, `[[`, "value"))]]$par
+  }
+  names(par) <- c(if (d_libre) "d", if (p) paste0("ar", seq_len(p)), if (q) paste0("ma", seq_len(q)))
+  eps <- residus_farima(par, u, p, q, d_libre); s2 <- mean(eps^2)
+  out <- list(par = par, eps = eps, s2 = s2, p = p, q = q, d_libre = d_libre, mu = mu,
+              bic = N * log(s2) + k * log(N), D = matrix(0, N, 0))
+  if (k == 0 || !variance) return(out)
+  D <- sapply(seq_len(k), function(j) {
+    e <- replace(numeric(k), j, h)
+    (residus_farima(par + e, u, p, q, d_libre) - residus_farima(par - e, u, p, q, d_libre)) / (2 * h)
+  })
+  J <- crossprod(D) / N; Ji <- solve(J)
+  I <- N * lrvar(eps * D, type = "Andrews", prewhite = TRUE)    # variance de long terme de eps_t D_t
+  c(out[names(out) != "D"], list(D = D, J = J, V_fort = s2 * Ji / N, V_faible = Ji %*% I %*% Ji / N))
+}
+
+# Coefficients des petits modèles : variance forte contre variance faible
+petits <- list(`AR(1)` = c(1, 0), `MA(1)` = c(0, 1), `AR(2)` = c(2, 0), `MA(2)` = c(0, 2))
+aj_arma <- lapply(petits, function(o) ajuster_farima(r, o[1], o[2], FALSE))
+coef_faible <- do.call(rbind, lapply(names(petits), function(m) {
+  a <- aj_arma[[m]]; ml <- modeles[[paste(petits[[m]], collapse = " ")]]
+  se_f <- sqrt(diag(a$V_fort)); se_w <- sqrt(diag(a$V_faible))
+  data.frame(Modèle = m, Coefficient = names(a$par), `Moindres carrés` = a$par,
+             `Vraisemblance (Arima)` = coef(ml)[names(a$par)],
+             `ÉT fort` = se_f, `ÉT faible` = se_w, Ratio = se_w / se_f,
+             `p fort` = 2 * (1 - pnorm(abs(a$par / se_f))), `p faible` = 2 * (1 - pnorm(abs(a$par / se_w))),
+             check.names = FALSE)
+}))
+tab(coef_faible, digits = c(0, 0, 4, 4, 4, 4, 2, 3, 3), row.names = FALSE,
+    caption = "Coefficients des petits ARMA : écarts-types sous bruit fort et sous bruit faible")
+
+# Nullité jointe des coefficients de AR(k) et MA(k)
+joint <- list(`AR(1)` = c(1, 0), `AR(2)` = c(2, 0), `AR(5)` = c(5, 0),
+              `MA(1)` = c(0, 1), `MA(2)` = c(0, 2), `MA(5)` = c(0, 5))
+wald_faible <- t(sapply(joint, function(o) {
+  a <- ajuster_farima(r, o[1], o[2], FALSE)
+  w <- function(V) sum(a$par * solve(V, a$par))
+  c(`Coefficients` = length(a$par), `Wald fort` = w(a$V_fort), `p fort` = 1 - pchisq(w(a$V_fort), length(a$par)),
+    `Wald faible` = w(a$V_faible), `p faible` = 1 - pchisq(w(a$V_faible), length(a$par)))
+}))
+tab(wald_faible, digits = c(0, 2, 3, 2, 3), caption = "Test de Wald de nullité jointe : variance forte et variance faible")
+
+plus_proche <- rownames(wald_faible)[which.min(wald_faible[, "p fort"])]
+aj_11 <- ajuster_farima(r, 1, 1, FALSE, variance = FALSE)
+```
+
+**Lecture.**
+
+- **Les écarts-types faibles sont `r f(min(coef_faible$Ratio))` à `r f(max(coef_faible$Ratio))` fois plus grands que les écarts-types usuels.** Les grappes de volatilité rendent les produits $\varepsilon_t \varepsilon_{t-k}$ plus dispersés qu'ils ne le seraient sous indépendance : l'inférence usuelle surestime la précision des coefficients. Les estimations des moindres carrés coïncident avec celles du maximum de vraisemblance (écart maximal `r format(signif(max(abs(coef_faible[[3]] - coef_faible[[4]])), 1), scientific = TRUE)`).
+- **Aucun coefficient ni aucun groupe de coefficients n'est significatif**, quelle que soit la variance. Le modèle le plus proche du rejet sous la variance forte, l'`r plus_proche` (p = `r f(wald_faible[plus_proche, "p fort"], 3)`), en est nettement éloigné sous la variance faible (p = `r f(wald_faible[plus_proche, "p faible"], 3)`). L'inférence robuste **renforce** le choix de la marche aléatoire.
+- **L'ARMA(1,1) n'est pas identifié.** La théorie des ARMA faibles suppose que les polynômes AR et MA n'ont pas de racine commune. Si le vrai modèle est un bruit blanc, tout couple $\phi = -\theta$ convient : les moindres carrés donnent $(\hat\phi, \hat\theta) =$ (`r f(aj_11$par[1], 2)` ; `r f(aj_11$par[2], 2)`), le maximum de vraisemblance (`r f(coef(modeles[["1 1"]])["ar1"], 2)` ; `r f(coef(modeles[["1 1"]])["ma1"], 2)`), et aucun écart-type n'a de sens. C'est la version asymptotique du sur-paramétrage vu sur les racines.
+
+## Mémoire longue : le modèle ARFIMA
+
+L'estimation GPH de l'étape 1 et les ratios de variance inférieurs à 1 aux longs horizons laissent ouverte une dernière extension : un ordre d'intégration **fractionnaire**. Le modèle ARFIMA($p$, $d$, $q$) de Granger et Joyeux (1980) et Hosking (1981) s'écrit sur les rendements
+$$
+\phi(L)\,(1 - L)^{d}\,(r_t - \mu) = \theta(L)\,\varepsilon_t, \qquad -\tfrac12 < d < \tfrac12,
+\qquad (1 - L)^d = \sum_{k \ge 0} \pi_k L^k,\; \pi_0 = 1,\; \pi_k = \pi_{k-1}\,\frac{k - 1 - d}{k}.
+$$
+Le log-prix est alors intégré d'ordre $1 + d$. Avec $d > 0$, les rendements ont une **mémoire longue** (autocorrélations positives qui décroissent hyperboliquement) ; avec $d < 0$, ils sont **anti-persistants** (retour à la moyenne aux basses fréquences). La marche aléatoire est le cas $d = p = q = 0$.
+
+Nous estimons $d$ de deux façons complémentaires :
+
+- **Whittle local** (Robinson, 1995) : estimateur semi-paramétrique qui n'utilise que les $m$ plus basses fréquences du périodogramme, sans rien supposer sur la dynamique de court terme. Son écart-type asymptotique $1 / (2\sqrt m)$ reste valable en présence d'hétéroscédasticité conditionnelle (Robinson et Henry, 1999). Nous le calculons pour plusieurs largeurs de bande et sur des sous-périodes.
+- **ARFIMA paramétrique** ($p, q \le 1$), estimé par moindres carrés conditionnels sur les rendements centrés, avec la variance sandwich des **ARFIMA faibles** (Boubacar Maïnassara, Esstafa et Saussereau, 2021), qui étend celle de la section précédente.
+
+```{r}
+#| label: whittle-local
+# Whittle local : d minimise R(d) = log(mean(lambda_j^(2d) I_j)) - 2d mean(log lambda_j), j = 1..m
+whittle_local <- function(x, m) {
+  N <- length(x); lam <- 2 * pi * (1:m) / N
+  Ij <- Mod(fft(x - mean(x))[2:(m + 1)])^2 / (2 * pi * N)
+  R <- function(d) log(mean(lam^(2 * d) * Ij)) - 2 * d * mean(log(lam))
+  d <- optimize(R, c(-0.49, 0.99))$minimum
+  c(d = d, se = 1 / (2 * sqrt(m)))
+}
+periodes_lw <- list(`Apprentissage complet` = rep(TRUE, length(r)),
+                    `2010-2019`             = dates_r < as.Date("2020-01-01"),
+                    `07/2020-2025`          = dates_r >= as.Date("2020-07-01"),
+                    `Sans le krach de 2020` = !(dates_r >= as.Date("2020-02-15") & dates_r < as.Date("2020-07-01")))
+lw <- do.call(rbind, lapply(names(periodes_lw), function(nm) {
+  x <- r[periodes_lw[[nm]]]
+  do.call(rbind, lapply(c(0.5, 0.6, 0.7), function(bw) {
+    m <- floor(length(x)^bw); w <- whittle_local(x, m)
+    data.frame(Période = nm, `Largeur de bande` = bw, m = m, `Périodes couvertes (séances)` = paste0("≥ ", round(length(x) / m)),
+               d = w[["d"]], `Écart-type` = w[["se"]], `p (d = 0)` = 2 * (1 - pnorm(abs(w[["d"]] / w[["se"]]))),
+               check.names = FALSE)
+  }))
+}))
+tab(lw, digits = c(0, 1, 0, 0, 3, 3, 3), row.names = FALSE,
+    caption = "Whittle local : ordre d'intégration fractionnaire des rendements")
+lw_tout <- lw[lw$Période == "Apprentissage complet", ]
+```
+
+```{r}
+#| label: arfima
+grille_f <- expand.grid(p = 0:1, q = 0:1, d_libre = c(TRUE, FALSE))
+aj_f <- lapply(seq_len(nrow(grille_f)), function(i) ajuster_farima(r, grille_f$p[i], grille_f$q[i], grille_f$d_libre[i]))
+nom_f <- with(grille_f, ifelse(d_libre, paste0("ARFIMA(", p, ",d,", q, ")"), paste0("ARMA(", p, ",", q, ")")))
+names(aj_f) <- nom_f
+farima_tab <- data.frame(
+  Modèle = nom_f,
+  d = sapply(aj_f, function(a) if (a$d_libre) a$par[["d"]] else NA),
+  `ÉT fort` = sapply(aj_f, function(a) if (a$d_libre) sqrt(a$V_fort[1, 1]) else NA),
+  `ÉT faible` = sapply(aj_f, function(a) if (a$d_libre) sqrt(a$V_faible[1, 1]) else NA),
+  `σ̂ (%)` = sqrt(sapply(aj_f, `[[`, "s2")),
+  ΔBIC = sapply(aj_f, `[[`, "bic") - min(sapply(aj_f, `[[`, "bic")),
+  check.names = FALSE)
+farima_tab$`p faible (d = 0)` <- 2 * (1 - pnorm(abs(farima_tab$d / farima_tab$`ÉT faible`)))
+tab(farima_tab[, c(1:4, 7, 5, 6)], digits = c(0, 4, 4, 4, 3, 4, 1), row.names = FALSE,
+    caption = "ARFIMA et ARMA estimés par moindres carrés (BIC quasi-gaussien, 0 = meilleur)")
+
+# ARFIMA retenu pour la prévision : le meilleur BIC parmi les modèles où d est libre
+f_libre <- farima_tab[grille_f$d_libre, ]
+nom_farima <- f_libre$Modèle[which.min(f_libre$ΔBIC)]
+aj_farima <- aj_f[[nom_farima]]
+f_11 <- farima_tab[farima_tab$Modèle == "ARFIMA(1,d,1)", ]
+```
+
+**Lecture.**
+
+- **Aux basses fréquences, les rendements sont anti-persistants.** Le Whittle local donne $\hat d$ entre `r f(min(lw$d), 2)` et `r f(max(lw$d), 2)`, significativement négatif à 5 % sur `r ifelse(all(lw[["p (d = 0)"]] < 0.05), paste("les", nrow(lw)), paste(sum(lw[["p (d = 0)"]] < 0.05), "des", nrow(lw)))` combinaisons de période et de largeur de bande, y compris hors du krach de 2020. Le log-prix serait donc intégré d'un ordre légèrement **inférieur à 1** : un léger retour à la moyenne, qui confirme l'estimation GPH de l'étape 1.
+- **Ce retour à la moyenne ne concerne que les horizons longs.** $|\hat d|$ diminue quand on élargit la bande, c'est-à-dire quand on ajoute des fréquences plus élevées : `r f(lw_tout$d[1], 2)` sur les cycles de plus de `r sub("≥ ", "", lw_tout[1, 4])` séances, `r f(lw_tout$d[3], 2)` sur ceux de plus de `r sub("≥ ", "", lw_tout[3, 4])` séances. Le phénomène se situe à l'échelle de plusieurs mois.
+- **Le modèle paramétrique, qui décrit toutes les fréquences à la fois, ne le retient pas.** Dans l'`r nom_farima`, $\hat d =$ `r f(aj_farima$par[["d"]], 3)`, non significatif avec la variance faible (p = `r f(farima_tab[farima_tab$Modèle == nom_farima, "p faible (d = 0)"], 2)`), et le BIC lui préfère la marche aléatoire de `r f(farima_tab[farima_tab$Modèle == nom_farima, "ΔBIC"], 1)` points. L'ARFIMA(1,d,1) sépare mieux les deux échelles ($\hat d =$ `r f(f_11$d, 3)`, p faible = `r f(f_11[["p faible (d = 0)"]], 3)`) mais au prix de termes AR et MA qui se compensent en partie, et son BIC est le plus mauvais de la grille.
+- **Ici aussi, la variance faible compte** : l'écart-type de $\hat d$ y est jusqu'à `r f(max(farima_tab[["ÉT faible"]] / farima_tab[["ÉT fort"]], na.rm = TRUE), 1)` fois plus grand que l'écart-type usuel, qui conclurait à tort à une anti-persistance significative dans les ARFIMA avec termes AR ou MA.
+
+L'anti-persistance de long terme est réelle mais d'ampleur négligeable à l'horizon d'une séance. Nous gardons l'`r nom_farima` comme **concurrent** à l'étape 4, pour vérifier qu'elle n'apporte rien en prévision.
+
+**Modèle retenu à l'issue de l'estimation : ARIMA(0, 1, 0) sans dérive**, soit
+$$
+y_t = y_{t-1} + \varepsilon_t \quad\Longleftrightarrow\quad r_t = \varepsilon_t,
+\qquad \hat\sigma_\varepsilon = `r f(sqrt(mean(r^2)), 3)` \text{ \%}.
+$$
+Ce modèle n'a pas d'autre paramètre que la variance : sa validation porte entièrement sur les propriétés de $\varepsilon_t = r_t$.
+
+## Le rival à tendance déterministe
+
+Par prudence (section sur l'ordre $d$), nous estimons aussi $y_t = a + b\,t + u_t$, où $u_t$ suit un AR($p$) choisi par le BIC.
+
+```{r}
+#| label: ts-modele
+tt <- seq_along(y)
+ts_bic <- sapply(0:4, function(p) Arima(y, order = c(p, 0, 0), xreg = tt, method = "ML")$bic)
+p_ts   <- (0:4)[which.min(ts_bic)]
+fit_ts <- Arima(y, order = c(p_ts, 0, 0), xreg = tt, method = "ML")
+fit_ts
+demi_vie_ts <- log(0.5) / log(coef(fit_ts)["ar1"])
+```
+
+Le BIC retient un AR(`r p_ts`), de coefficient `r f(coef(fit_ts)["ar1"], 4)` : une racine **à peine inférieure à 1**. Un choc mettrait environ `r round(demi_vie_ts)` séances (`r f(demi_vie_ts / 252, 1)` an) à se résorber de moitié. Ce modèle impose une tendance de `r f(100 * 252 * coef(fit_ts)["xreg"], 1)` % par an vers laquelle le cours est rappelé, hypothèse que l'étape 4 permettra de juger.
+
+# Étape 3 : validation
+
+Valider l'ARIMA(0,1,0), c'est vérifier que $\varepsilon_t = r_t$ est un **bruit blanc**. Il faut distinguer deux notions :
+
+| Notion | Définition | Conséquence si elle tient |
+|---|---|---|
+| Bruit blanc **faible** | $E[\varepsilon_t] = 0$, variance constante, $\mathrm{Cov}(\varepsilon_t, \varepsilon_{t-k}) = 0$ | aucune prévision **linéaire** du rendement ne bat zéro : la partie ARIMA est correcte |
+| Bruit blanc **fort** (i.i.d.) | $\varepsilon_t$ indépendants et de même loi | en plus, les intervalles de prévision à variance constante sont valides |
+
+La partie ARIMA est validée par la première propriété ; la seconde conditionne la qualité des intervalles.
+
+## Absence d'autocorrélation
+
+### Ljung-Box usuel contre Ljung-Box robuste
+
+Le test de Ljung-Box usuel suppose les résidus **indépendants**. Sous hétéroscédasticité conditionnelle, sa statistique n'a plus une loi du $\chi^2$ et il **rejette trop souvent** l'absence d'autocorrélation (Lobato, Nankervis et Savin, 2001 ; Francq et Zakoïan, 2019). Le test robuste réduit chaque autocorrélation par son propre écart-type sous hétéroscédasticité. Comme le modèle n'a aucun coefficient de moyenne estimé, le test robuste s'applique ici **exactement**, sans correction des degrés de liberté.
+
+```{r}
+#| label: lb-rw
+retards <- c(5, 10, 15, 20, 30, 50)
+lb_tab <- data.frame(
+  Retard = retards,
+  `Ljung-Box usuel (p)`  = sapply(retards, function(h) Box.test(r, lag = h, type = "Ljung-Box")$p.value),
+  `Ljung-Box robuste (p)` = sapply(retards, function(h) lb_robuste(r, h)),
+  check.names = FALSE)
+tab(lb_tab, digits = c(0, 4, 3), row.names = FALSE)
+```
+
+**Lecture.** Le test usuel rejette à partir du retard 10, le test robuste **à aucun retard** : les autocorrélations apparentes s'expliquent entièrement par les grappes de volatilité. Les rendements sont **non corrélés**.
+
+### Portmanteau des ARMA faibles (Francq, Roy et Zakoïan)
+
+Le test robuste précédent traite chaque autocorrélation séparément et ne s'applique exactement qu'à un modèle sans paramètre estimé. Francq, Roy et Zakoïan (2005) donnent la loi exacte de la statistique de Box-Pierce $Q_m = n \sum_{k=1}^m \hat\rho_\varepsilon(k)^2$ pour les **résidus d'un ARMA faible estimé**. Le vecteur $\sqrt n\,\hat\rho_m$ est asymptotiquement normal, de variance $\Sigma_\rho$ qui tient compte à la fois de la dépendance du bruit et de l'estimation des paramètres :
+$$
+\sqrt n\,\hat\gamma_m \approx \frac{1}{\sqrt n} \sum_t \Big( \varepsilon_t\, \mathbf{e}_{t} - \Phi_m J^{-1} \varepsilon_t D_t \Big),
+\qquad \mathbf{e}_{t} = (\varepsilon_{t-1}, \dots, \varepsilon_{t-m})^\top,
+\qquad \Phi_m = E\!\left[\mathbf{e}_{t} D_t^\top\right].
+$$
+$Q_m$ suit alors une somme pondérée $\sum_i \xi_i Z_i^2$ de $\chi^2(1)$ indépendants, où les $\xi_i$ sont les valeurs propres de $\Sigma_\rho$. Sous bruit fort, on retrouve le $\chi^2(m - p - q)$ habituel. Nous estimons $\Sigma_\rho$ par la variance de long terme du terme entre parenthèses et calculons la p-value par simulation (100 000 tirages).
+
+```{r}
+#| label: portmanteau-frz
+portmanteau_frz <- function(aj, m, nsim = 1e5) {
+  eps <- aj$eps; N <- length(eps); s2 <- mean(eps^2)
+  retards <- embed(c(rep(0, m), eps), m + 1)[, -1, drop = FALSE]     # eps_{t-1}, ..., eps_{t-m}
+  rho <- colSums(eps * retards) / N / s2
+  Z <- eps * retards
+  if (ncol(aj$D) > 0) {                                                 # correction pour l'estimation
+    Phi <- crossprod(retards, aj$D) / N
+    Z <- Z - (eps * aj$D) %*% solve(aj$J) %*% t(Phi)
+  }
+  S <- N * lrvar(Z, type = "Andrews", prewhite = FALSE) / s2^2
+  xi <- pmax(eigen(S, symmetric = TRUE, only.values = TRUE)$values, 0)
+  Q <- N * sum(rho^2)
+  set.seed(1)
+  sim <- colSums(xi * matrix(rnorm(m * nsim)^2, m))
+  k <- aj$p + aj$q + aj$d_libre
+  c(Q = Q, `p usuelle` = 1 - pchisq(Q, m - k), `p Francq-Roy-Zakoïan` = mean(sim >= Q))
+}
+
+# Marche aléatoire sans dérive : aucun paramètre, eps_t = r_t
+aj_rw <- list(eps = r, D = matrix(0, length(r), 0), p = 0, q = 0, d_libre = FALSE)
+a_valider <- c(list(`ARIMA(0,1,0)` = aj_rw), aj_arma[c("AR(1)", "MA(1)")], setNames(list(aj_farima), nom_farima))
+frz <- do.call(rbind, lapply(names(a_valider), function(nm)
+  do.call(rbind, lapply(c(10, 20), function(m)
+    data.frame(Modèle = nm, m = m, t(portmanteau_frz(a_valider[[nm]], m)), check.names = FALSE)))))
+tab(frz, digits = c(0, 0, 1, 4, 3), row.names = FALSE,
+    col.names = c("Modèle", "Retards m", "Q de Box-Pierce", "p-value usuelle (χ²)", "p-value Francq-Roy-Zakoïan"))
+```
+
+**Lecture.** La p-value usuelle rejette l'absence d'autocorrélation pour tous les modèles (au plus `r fp(max(frz[["p usuelle"]]))`), la version de Francq, Roy et Zakoïan pour aucun (au moins `r f(min(frz[["p Francq-Roy-Zakoïan"]]), 2)`). Le test joint confirme donc le test robuste retard par retard : **les résidus de la marche aléatoire, comme ceux des petits ARMA et de l'ARFIMA, sont un bruit blanc faible**. Les candidats plus riches n'expliquent aucune autocorrélation que la marche aléatoire laisserait de côté.
+
+### Ratio de variance de Lo et MacKinlay
+
+Si les rendements ne sont pas corrélés, la variance du rendement sur $q$ séances vaut $q$ fois celle d'une séance : le ratio $VR(q)$ doit valoir 1. Un ratio inférieur à 1 signalerait un retour à la moyenne, supérieur à 1 une inertie. La statistique $z^*(q)$ est robuste à l'hétéroscédasticité.
+
+```{r}
+#| label: vr
+vr <- t(sapply(c(2, 5, 10, 20, 60), function(q) ratio_variance(r, q)))
+tab(vr, digits = c(0, 3, 2, 3), col.names = c("q (séances)", "VR(q)", "z*(q)", "p-value"))
+```
+
+Aucun ratio n'est significativement différent de 1, jusqu'à un horizon de trois mois. Les ratios inférieurs à 1 aux longs horizons sont cohérents avec le léger retour à la moyenne vu par GPH, mais **non significatifs**.
+
+### Tests de sur-ajustement
+
+Box et Jenkins recommandent de vérifier qu'**ajouter** des termes au modèle retenu n'apporte rien. Nous régressons $r_t$ sur ses $k$ premiers retards et testons la nullité jointe des coefficients avec une matrice de variance de White, robuste à l'hétéroscédasticité.
+
+```{r}
+#| label: surajustement
+X <- embed(r, 21)
+sur <- t(sapply(c(1, 2, 5, 10, 20), function(k) {
+  m <- lm(X[, 1] ~ X[, 2:(k + 1)])
+  w <- waldtest(m, vcov = vcovHC(m, type = "HC0"), test = "Chisq")
+  c(`Retards ajoutés` = k, `R² (%)` = 100 * summary(m)$r.squared,
+    `Wald robuste` = w$Chisq[2], `p-value` = w$`Pr(>Chisq)`[2])
+}))
+tab(sur, digits = c(0, 2, 2, 3))
+
+# MA(1) et ARMA(1,1) : t de Student robuste via les autocorrélations
+ar1 <- lm(X[, 1] ~ X[, 2]); ct_ar1 <- coeftest(ar1, vcov = vcovHC(ar1, type = "HC0"))
+```
+
+Aucun ensemble de retards n'est significatif. Le coefficient AR(1), par exemple, vaut `r f(ct_ar1[2, 1], 3)` (p = `r f(ct_ar1[2, 4], 2)`), et même 20 retards réunis expliquent moins de `r f(max(sur[, 2]), 1)` % de la variance du rendement. **La moyenne conditionnelle est correctement spécifiée par la marche aléatoire.**
+
+### Stabilité sur des sous-périodes
+
+```{r}
+#| label: stabilite-rw
+sp <- list(`2010-2014` = dates_r < as.Date("2015-01-01"),
+           `2015-2019` = dates_r >= as.Date("2015-01-01") & dates_r < as.Date("2020-01-01"),
+           `2020-2025` = dates_r >= as.Date("2020-01-01"))
+stab <- t(sapply(sp, function(s) c(Séances = sum(s), `Moyenne (%)` = mean(r[s]), `Écart-type (%)` = sd(r[s]),
+                                   `ρ(1)` = acf(r[s], 1, plot = FALSE)$acf[2],
+                                   `LB robuste 10 (p)` = lb_robuste(r[s], 10),
+                                   `LB robuste 20 (p)` = lb_robuste(r[s], 20))))
+tab(stab, digits = c(0, 4, 3, 3, 3, 3))
+```
+
+L'absence d'autocorrélation tient **sur chaque sous-période** : la conclusion ne dépend pas d'un épisode particulier. L'écart-type, en revanche, varie d'une période à l'autre, ce qui annonce le point suivant.
+
+## Indépendance : hétéroscédasticité conditionnelle
+
+```{r}
+#| label: arch
+arch <- data.frame(
+  Retards = c(1, 5, 10, 20),
+  `ARCH-LM (p)` = fp(sapply(c(1, 5, 10, 20), function(l) ArchTest(r - mean(r), lags = l)$p.value)),
+  `McLeod-Li, Ljung-Box sur r² (p)` = fp(sapply(c(1, 5, 10, 20), function(l) Box.test(r^2, lag = l, type = "Ljung-Box")$p.value)),
+  check.names = FALSE)
+tab(arch, row.names = FALSE, align = "rrr")
+```
+
+```{r}
+#| label: fig-r2
+#| fig-cap: "Autocorrélations des rendements au carré et en valeur absolue"
+#| fig-width: 10
+#| fig-height: 3.8
+par(oma = c(1.5, 0, 0, 0), mfrow = c(1, 2), mar = c(4, 4, 3, 1))
+acf(r^2, lag.max = 60, main = "r² : grappes de volatilité", xlab = "Retard", ylab = "ACF", ylim = c(-0.05, 0.4))
+acf(abs(r), lag.max = 60, main = "|r|", xlab = "Retard", ylab = "ACF", ylim = c(-0.05, 0.4))
+source_fig()
+```
+
+Les carrés et les valeurs absolues des rendements sont **fortement et durablement autocorrélés** : l'ampleur d'un mouvement dépend des précédentes (effet ARCH, Engle, 1982). Les résidus sont donc un bruit blanc **faible mais pas fort**.
+
+## Normalité
+
+```{r}
+#| label: normalite
+jb <- jarque.bera.test(r)
+c(Asymétrie = moments::skewness(r), `Kurtosis` = moments::kurtosis(r),
+  `Jarque-Bera` = unname(jb$statistic), `p-value` = jb$p.value) |> round(3)
+```
+
+La kurtosis vaut `r f(moments::kurtosis(r), 1)`, contre 3 pour une loi normale, et l'asymétrie est négative : les fortes baisses sont plus fréquentes que les fortes hausses. La normalité est très nettement rejetée.
+
+## Bilan de la validation de l'ARIMA(0,1,0)
+
+| Propriété | Résultat | Conséquence |
+|---|---|---|
+| Absence d'autocorrélation (robuste) | **validée** à tous les retards et sur toutes les sous-périodes | la partie ARIMA est correcte |
+| Sur-ajustement | **aucun terme AR ou MA significatif** | le modèle n'est pas trop petit |
+| Variance constante | **rejetée** (ARCH-LM) | les intervalles à variance constante sont faux |
+| Normalité | **rejetée** (queues épaisses, asymétrie) | les quantiles normaux sous-estiment le risque |
+
+La boucle de Box et Jenkins impose de **corriger ce qui échoue**. La moyenne conditionnelle n'est pas en cause ; ce sont la variance et la loi des innovations qu'il faut modéliser. Nous complétons donc le modèle par une équation de variance conditionnelle, puis refaisons la validation sur les **résidus standardisés** $z_t = \varepsilon_t / \sigma_t$, qui doivent cette fois être i.i.d.
+
+## Modélisation de la variance conditionnelle
+
+### Sélection
+
+Nous comparons trois familles, combinées à trois lois pour $z_t$ :
+
+- **GARCH** (Bollerslev, 1986) : $\sigma_t^2 = \omega + \alpha\,\varepsilon_{t-1}^2 + \beta\,\sigma_{t-1}^2$ ;
+- **GJR-GARCH** (Glosten, Jagannathan et Runkle, 1993) : ajoute un terme $\gamma\,\varepsilon_{t-1}^2\,\mathbb{1}_{\varepsilon_{t-1} < 0}$, propre aux baisses ;
+- **EGARCH** (Nelson, 1991) : $\log \sigma_t^2 = \omega + \alpha\,z_{t-1} + \gamma\,(|z_{t-1}| - E|z_{t-1}|) + \beta \log \sigma_{t-1}^2$. Le terme $\alpha$ capte l'**effet de levier** (une baisse accroît plus la volatilité qu'une hausse de même taille) et aucune contrainte de positivité n'est nécessaire ;
+- lois : **normale**, **Student**, **Student asymétrique** (Fernández et Steel, 1998).
+
+L'équation de moyenne est celle de l'ARIMA(0,1,0), avec ou sans dérive. Les critères sont rapportés au nombre d'observations.
+
+```{r}
+#| label: selection-variance
+specif <- function(modele, loi, ordre = c(1, 1), moyenne = FALSE, arma = c(0, 0))
+  ugarchspec(variance.model = list(model = modele, garchOrder = ordre),
+             mean.model = list(armaOrder = arma, include.mean = moyenne),
+             distribution.model = loi)
+
+comb <- expand.grid(modele = c("sGARCH", "gjrGARCH", "eGARCH"), loi = c("norm", "std", "sstd"),
+                    moyenne = c(FALSE, TRUE), stringsAsFactors = FALSE)
+crit <- t(sapply(seq_len(nrow(comb)), function(i) {
+  fit <- ugarchfit(specif(comb$modele[i], comb$loi[i], moyenne = comb$moyenne[i]), r, solver = "hybrid")
+  infocriteria(fit)[1:2]
+}))
+comb$AIC <- crit[, 1]; comb$BIC <- crit[, 2]
+comb$loi <- c(norm = "normale", std = "Student", sstd = "Student asymétrique")[comb$loi]
+comb$moyenne <- ifelse(comb$moyenne, "avec dérive", "sans dérive")
+tab(head(comb[order(comb$BIC), ], 8), digits = 4, row.names = FALSE,
+    col.names = c("Variance", "Loi", "Moyenne", "AIC", "BIC"), caption = "Huit meilleures spécifications (BIC)")
+
+meilleur <- comb[which.min(comb$BIC), ]
+```
+
+```{r}
+#| label: ordres-variance
+nom_mod <- c(sGARCH = "GARCH", gjrGARCH = "GJR-GARCH", eGARCH = "EGARCH")
+loi_code <- unname(c(normale = "norm", Student = "std", `Student asymétrique` = "sstd")[meilleur$loi])
+moy_code <- meilleur$moyenne == "avec dérive"
+ordres <- list(c(1, 1), c(1, 2), c(2, 1), c(2, 2))
+ord_tab <- t(sapply(ordres, function(o) {
+  fit <- ugarchfit(specif(meilleur$modele, loi_code, o, moy_code), r, solver = "hybrid")
+  c(p = o[1], q = o[2], BIC = infocriteria(fit)[2])
+}))
+# Moyenne AR(1) avec la même variance : un terme de moyenne devient-il utile une fois la variance modélisée ?
+fit_ar1v <- ugarchfit(specif(meilleur$modele, loi_code, moyenne = moy_code, arma = c(1, 0)), r, solver = "hybrid")
+ord_tab <- rbind(ord_tab, c(p = 1, q = 1, BIC = infocriteria(fit_ar1v)[2]))
+rownames(ord_tab) <- c(paste0(nom_mod[meilleur$modele], "(", sapply(ordres, paste, collapse = ","), ")"),
+                       paste0("AR(1) + ", nom_mod[meilleur$modele], "(1,1)"))
+tab(ord_tab[, "BIC", drop = FALSE], digits = 5, caption = "Ordres de la variance et terme AR(1) en moyenne")
+```
+
+Le BIC retient un **`r nom_mod[meilleur$modele]`(1,1) à loi `r meilleur$loi`, `r meilleur$moyenne`**. Augmenter les ordres de la variance ne l'améliore pas, et un terme AR(1) en moyenne reste inutile même une fois l'hétéroscédasticité prise en compte : la sélection de la moyenne est confirmée.
+
+### Estimation
+
+```{r}
+#| label: estimation-egarch
+spec_final <- specif(meilleur$modele, loi_code, c(1, 1), moy_code)
+fit_final  <- ugarchfit(spec_final, r, solver = "hybrid")
+coefs <- fit_final@fit$robust.matcoef
+colnames(coefs) <- c("Estimation", "Écart-type robuste", "t", "p-value")
+tab(coefs, digits = 4)
+cf <- coef(fit_final)
+```
+
+Les écarts-types sont ceux du **quasi-maximum de vraisemblance** (Bollerslev et Wooldridge, 1992), valables même si la loi supposée n'est pas exacte. Tous les paramètres sont significatifs.
+
+- **Persistance** : $\hat\beta =$ `r f(cf["beta1"], 3)` ; la demi-vie d'un choc de volatilité est de `r round(halflife(fit_final))` séances, soit près d'un mois.
+- **Effet de levier** : $\hat\alpha =$ `r f(cf["alpha1"], 3)` < 0. À ampleur égale, une baisse accroît davantage la volatilité du lendemain qu'une hausse.
+- **Effet de taille** : $\hat\gamma =$ `r f(cf["gamma1"], 3)` > 0, les grands chocs accroissent la volatilité.
+- **Loi** : $\hat\nu =$ `r f(cf["shape"], 1)` degrés de liberté (queues épaisses) et une asymétrie de `r f(cf["skew"], 3)` < 1 (queue gauche plus lourde).
+
+### Validation des résidus standardisés
+
+Si le modèle est correct, $z_t = \varepsilon_t / \hat\sigma_t$ est i.i.d. de la loi supposée. Les tests usuels redeviennent alors valides.
+
+```{r}
+#| label: validation-egarch
+z <- as.numeric(residuals(fit_final, standardize = TRUE))
+val <- data.frame(
+  Test = c(paste("Ljung-Box sur z, retard", c(10, 20, 30)),
+           paste("Ljung-Box sur z², retard", c(10, 20, 30)),
+           "ARCH-LM sur z, 10 retards",
+           "Biais de signe, effet joint (Engle et Ng, 1993)",
+           "Adéquation de la loi, Pearson à 40 classes"),
+  H0 = c(rep("pas d'autocorrélation", 3), rep("pas d'effet ARCH résiduel", 3), "pas d'effet ARCH résiduel",
+         "asymétrie bien captée", "la loi supposée convient"),
+  p = c(sapply(c(10, 20, 30), function(h) Box.test(z, h, "Ljung-Box")$p.value),
+        sapply(c(10, 20, 30), function(h) Box.test(z^2, h, "Ljung-Box", fitdf = 2)$p.value),
+        ArchTest(z, lags = 10)$p.value,
+        signbias(fit_final)["Joint Effect", "prob"],
+        gof(fit_final, 40)[1, 3]))
+val$Conclusion <- ifelse(val$p > 0.05, "non rejetée", "rejetée")
+tab(val, digits = 3, row.names = FALSE, col.names = c("Test", "H0", "p-value", "H0 à 5 %"))
+```
+
+```{r}
+#| label: fig-validation-egarch
+#| fig-cap: "Résidus standardisés : autocorrélations de z et z², quantiles contre la loi estimée"
+#| fig-width: 11
+#| fig-height: 3.8
+par(oma = c(1.5, 0, 0, 0), mfrow = c(1, 3), mar = c(4, 4, 3, 1))
+acf(z, lag.max = 30, main = "ACF de z", xlab = "Retard", ylab = "ACF", ylim = c(-0.1, 0.1))
+acf(z^2, lag.max = 30, main = "ACF de z²", xlab = "Retard", ylab = "ACF", ylim = c(-0.1, 0.1))
+pp_ <- ppoints(length(z))
+qth <- qdist(loi_code, pp_, mu = 0, sigma = 1, skew = cf["skew"], shape = cf["shape"])
+plot(qth, sort(z), pch = 20, cex = 0.5, main = "Quantiles de z (loi estimée)",
+     xlab = "Quantiles théoriques", ylab = "Quantiles observés")
+abline(0, 1, col = "red")
+source_fig()
+```
+
+```{r}
+#| label: nyblom
+ny <- nyblom(fit_final)
+role <- c(mu = "la dérive", omega = "le niveau de long terme de la volatilité",
+          alpha1 = "l'effet de levier", beta1 = "la persistance", gamma1 = "l'effet de taille",
+          skew = "l'asymétrie de la loi", shape = "l'épaisseur des queues de la loi")
+instable <- rownames(ny$IndividualStat)[which.max(ny$IndividualStat[, 1])]
+tab(data.frame(Paramètre = rownames(ny$IndividualStat), Rôle = role[rownames(ny$IndividualStat)],
+               Statistique = ny$IndividualStat[, 1]), digits = 3, row.names = FALSE,
+    caption = paste0("Test de Nyblom par paramètre (valeur critique à 5 % : ", f(ny$IndividualCritical["5%"], 2), ")"))
+```
+
+**Lecture.** Les autocorrélations de $z_t$ **et de $z_t^2$** ont disparu : le test de Ljung-Box, désormais applicable, ne rejette plus. L'effet de levier est entièrement capté (biais de signe non significatif) et le diagramme quantile-quantile suit la droite, y compris dans les queues : la loi de Student asymétrique convient.
+
+**Limite : stabilité.** Le test de Nyblom (1989) donne une statistique jointe de `r f(ny$JointStat, 2)`, pour une valeur critique de `r f(ny$JointCritical["5%"], 2)` à 5 % et de `r f(ny$JointCritical["1%"], 2)` à 1 %. `r ifelse(ny$JointStat > ny$JointCritical["5%"], "La stabilité des paramètres est rejetée à 5 %, ", "La stabilité des paramètres n'est pas rejetée, ")` le paramètre le plus instable étant `r instable` (`r role[instable]`) ; à 1 %, la stabilité `r ifelse(ny$JointStat > ny$JointCritical["1%"], "est également rejetée", "n'est plus rejetée")`. Sur 16 ans, qui incluent la crise de la zone euro, le Brexit et le Covid, ce résultat n'est pas surprenant ; il justifie de **réestimer le modèle régulièrement** en prévision, ce que nous faisons à l'étape 4.
+
+## Modèle retenu
+
+$$
+\boxed{\;
+\log P_t = \log P_{t-1} + \varepsilon_t, \qquad \varepsilon_t = \sigma_t z_t, \qquad
+\log \sigma_t^2 = \omega + \alpha z_{t-1} + \gamma\,(|z_{t-1}| - E|z_{t-1}|) + \beta \log \sigma_{t-1}^2,
+\qquad z_t \sim \text{Student asymétrique}\;}
+$$
+
+C'est un **ARIMA(0,1,0) à innovations EGARCH(1,1)**. La moyenne conditionnelle du log-prix de demain est celui d'aujourd'hui ; toute l'information exploitable du passé porte sur l'**ampleur** et l'**asymétrie** du mouvement à venir.
+
+# Étape 4 : prévision
+
+## Protocole
+
+- **Horizon** : une séance. Chaque jour du test, la prévision n'utilise que l'information disponible la veille.
+- **Réestimation** : les paramètres sont réestimés **tous les 21 jours de bourse** (environ un mois) sur une fenêtre croissante, ce que le test de Nyblom recommande. Entre deux réestimations, les paramètres sont figés et le modèle est simplement filtré.
+- **Concurrents** : tous les candidats de l'étape 2, l'`r nom_farima` et le rival à tendance déterministe. Le prix prévu est $\hat P_t = P_{t-1}\,e^{\hat r_t / 100}$ (médiane conditionnelle ; la correction de moyenne $e^{\sigma^2/2}$ vaut moins d'un point d'indice).
+
+```{r}
+#| label: previsions
+blocs <- split(test, ceiling(seq_along(test) / 21))
+
+# ARMA(p, q) sur r, réestimé à chaque bloc ; renvoie le log-rendement prévu
+prevoir_arma <- function(p, q, moyenne) {
+  unlist(lapply(blocs, function(b) {
+    x_est <- r_all[2:(min(b) - 1)]
+    fit <- tryCatch(Arima(x_est, order = c(p, 0, q), include.mean = moyenne, method = "CSS-ML"),
+                    error = function(e) Arima(x_est, order = c(p, 0, q), include.mean = moyenne, method = "CSS"))
+    as.numeric(fitted(Arima(r_all[2:max(b)], model = fit)))[b - 1]
+  }))
+}
+
+# Rival à tendance déterministe : AR(p_ts) autour d'une tendance linéaire du log-prix
+prevoir_ts <- function() {
+  unlist(lapply(blocs, function(b) {
+    i_est <- 1:(min(b) - 1)
+    fit <- Arima(y_all[i_est], order = c(p_ts, 0, 0), xreg = i_est, method = "ML")
+    y_hat <- as.numeric(fitted(Arima(y_all[1:max(b)], xreg = 1:max(b), model = fit)))[b]
+    100 * (y_hat - y_all[b - 1])
+  }))
+}
+
+candidats <- list(
+  "ARIMA(0,1,0)"             = c(0, 0, 0),
+  "ARIMA(0,1,0) avec dérive" = c(0, 0, 1),
+  "ARIMA(1,1,0)"             = c(1, 0, 1),
+  "ARIMA(0,1,1)"             = c(0, 1, 1),
+  "ARIMA(1,1,1)"             = c(1, 1, 1),
+  "ARIMA(2,1,2)"             = c(2, 2, 1),
+  "ARIMA(3,1,4)"             = c(3, 4, 1))
+candidats[[nom_aicc]] <- c(meilleur_aicc$p, meilleur_aicc$q, 1)
+
+r_prev <- sapply(candidats, function(o)
+  if (o[1] + o[2] == 0 && o[3] == 0) rep(0, length(test)) else prevoir_arma(o[1], o[2], o[3] == 1))
+r_prev <- cbind(r_prev, `Tendance déterministe + AR` = prevoir_ts())
+
+# ARFIMA retenu à l'étape 2, réestimé à chaque bloc (ordres p et q fixés, d réestimé)
+prevoir_farima <- function(p, q) {
+  unlist(lapply(blocs, function(b) {
+    fit <- ajuster_farima(r_all[2:(min(b) - 1)], p, q, TRUE, variance = FALSE)
+    u <- r_all[2:max(b)] - fit$mu
+    (fit$mu + u - residus_farima(fit$par, u, p, q, TRUE))[b - 1]   # u_t - eps_t ne dépend que du passé
+  }))
+}
+r_prev <- cbind(r_prev, prevoir_farima(aj_farima$p, aj_farima$q))
+colnames(r_prev)[ncol(r_prev)] <- nom_farima
+
+r_reel  <- r_all[test]
+P_reel  <- donnees$Close[test]
+P_veille <- donnees$Close[test - 1]
+P_prev  <- P_veille * exp(r_prev / 100)
+```
+
+## Prévision ponctuelle du cours
+
+Trois tests complètent les mesures d'erreur :
+
+- **Diebold-Mariano** (1995), avec la correction de Harvey, Leybourne et Newbold (1997) : H0, même erreur quadratique que la marche aléatoire (bilatéral) ;
+- **Clark-West** (2007) : la marche aléatoire est un cas particulier de chaque ARMA. Pour des modèles **emboîtés**, le Diebold-Mariano est trop conservateur ; le test de Clark-West corrige l'erreur du grand modèle du bruit d'estimation de ses paramètres. H0 : la marche aléatoire est le bon modèle ; H1 : le modèle plus grand prévoit mieux (unilatéral) ;
+- **Pesaran-Timmermann** (1992) : le modèle prévoit-il le **sens** du mouvement mieux que le hasard ?
+
+```{r}
+#| label: evaluation
+e_rw <- r_reel - r_prev[, "ARIMA(0,1,0)"]
+
+clark_west <- function(e_m, prev_m) {
+  fcw <- e_rw^2 - (e_m^2 - (r_prev[, "ARIMA(0,1,0)"] - prev_m)^2)
+  m <- lm(fcw ~ 1); t <- coef(m) / sqrt(NeweyWest(m, lag = 4, prewhite = FALSE))
+  as.numeric(1 - pnorm(t))
+}
+pesaran_timmermann <- function(obs, prev) {
+  N <- length(obs); py <- mean(obs > 0); px <- mean(prev > 0)
+  if (px %in% c(0, 1)) return(c(NA, NA))
+  ps <- py * px + (1 - py) * (1 - px); taux <- mean(sign(obs) == sign(prev))
+  v <- ps * (1 - ps) / N
+  w <- (2 * py - 1)^2 * px * (1 - px) / N + (2 * px - 1)^2 * py * (1 - py) / N + 4 * py * px * (1 - py) * (1 - px) / N^2
+  c(taux, 1 - pnorm((taux - ps) / sqrt(v - w)))
+}
+
+hausse_test <- 100 * (P_reel[length(P_reel)] / donnees$Close[min(test) - 1] - 1)
+vol_test <- sd(r_reel); vol_appr <- sd(r)
+
+ev <- do.call(rbind, lapply(colnames(r_prev), function(m) {
+  eP <- P_reel - P_prev[, m]; er <- r_reel - r_prev[, m]
+  est_rw <- m == "ARIMA(0,1,0)"
+  pt <- if (est_rw) c(NA, NA) else pesaran_timmermann(r_reel, r_prev[, m])
+  data.frame(Modèle = m, RMSE = sqrt(mean(eP^2)), MAE = mean(abs(eP)), `MAPE (%)` = 100 * mean(abs(eP) / P_reel),
+             `RMSE relatif` = sqrt(mean(er^2)) / sqrt(mean(e_rw^2)),
+             DM = if (est_rw) NA else dm.test(er, e_rw, h = 1, power = 2)$p.value,
+             CW = if (est_rw || m == "Tendance déterministe + AR") NA else clark_west(er, r_prev[, m]),
+             `Bon sens (%)` = 100 * pt[1], PT = pt[2], check.names = FALSE)
+}))
+tab(ev[order(ev$RMSE), ], digits = c(0, 2, 2, 3, 4, 3, 3, 1, 3), row.names = FALSE,
+    col.names = c("Modèle", "RMSE (points)", "MAE (points)", "MAPE (%)", "RMSE / marche aléatoire",
+                  "Diebold-Mariano (p)", "Clark-West (p)", "Bon sens (%)", "Pesaran-Timmermann (p)"),
+    caption = "Prévision à une séance sur les 250 séances du test")
+ratio_max <- max(ev$`RMSE relatif`)
+p_ts_dm <- ev$DM[ev$Modèle == "Tendance déterministe + AR"]
+ev_f <- ev[ev$Modèle == nom_farima, ]
+```
+
+« — » : test non défini (modèle de référence, ou prévisions toutes de même signe pour Pesaran-Timmermann). Le test de Clark-West ne s'applique pas au rival à tendance déterministe, qui n'est pas emboîté avec la marche aléatoire.
+
+```{r}
+#| label: fig-cumul
+#| fig-cap: "Erreur quadratique cumulée de chaque modèle moins celle de la marche aléatoire (sous zéro : meilleur)"
+#| fig-width: 10
+#| fig-height: 4.5
+autres <- setdiff(colnames(r_prev), "ARIMA(0,1,0)")
+cum <- sapply(autres, function(m) cumsum((r_reel - r_prev[, m])^2 - e_rw^2))
+couleurs <- hcl.colors(length(autres), "Dark 3")
+par(oma = c(1.5, 0, 0, 0), mar = c(3, 4.5, 1, 1))
+matplot(donnees$Date[test], cum, type = "l", lty = 1, lwd = 2, col = couleurs, xlab = "",
+        ylab = "Écart d'erreur cumulé (%²)", xaxt = "n")
+axis.Date(1, donnees$Date[test])
+abline(h = 0, lty = 2)
+legend("topleft", legend = autres, col = couleurs, lwd = 2, bty = "n", cex = 0.75, ncol = 2)
+source_fig()
+```
+
+**Lecture.**
+
+- **Aucun concurrent ne bat significativement la marche aléatoire** : tous les tests de Diebold-Mariano et de Clark-West sont non significatifs à 5 %, y compris pour les ARMA préférés par l'AIC. Les RMSE restent à moins de `r f(100 * (ratio_max - 1), 1)` % de celui de la marche aléatoire, dans un sens comme dans l'autre ; les modèles les plus paramétrés (ARIMA(3,1,4), `r nom_aicc`) sont parmi les moins bons.
+- **La mémoire longue n'aide pas à une séance** : l'`r nom_farima` a un RMSE égal à `r f(ev_f[["RMSE relatif"]], 4)` fois celui de la marche aléatoire (Diebold-Mariano : p = `r f(ev_f$DM, 2)` ; Clark-West : p = `r f(ev_f$CW, 2)`). L'anti-persistance détectée par le Whittle local, de période de plusieurs mois, est sans effet sur la prévision du lendemain.
+- **Le sens du mouvement n'est pas prévisible** : les taux de bonnes directions restent proches de ce que donnerait le hasard (test de Pesaran-Timmermann).
+- **Le rival à tendance déterministe est le moins bon** : il rappelle le cours vers une tendance estimée sur le passé, alors que l'indice a progressé de `r f(hausse_test, 1)` % sur l'année de test. Son écart avec la marche aléatoire n'est pas significatif à 5 % à une séance (p = `r f(p_ts_dm, 3)`), mais il va dans le sens du choix $d = 1$ ; la section sur le long horizon montre que l'écart devient alors considérable.
+
+Ces résultats sont ceux qu'annonçait la validation : la partie linéaire ne contient pas d'information exploitable, et les modèles plus riches ajoutent seulement du bruit d'estimation.
+
+## Prévision par intervalle
+
+C'est là que la validation de l'étape 3 prend tout son sens. Nous comparons les intervalles de prévision à une séance de deux versions de l'ARIMA(0,1,0) :
+
+- **variance constante, loi normale** : $\hat\sigma$ estimé sur toutes les séances précédentes ;
+- **modèle retenu** : variance EGARCH(1,1) et quantiles de la loi de Student asymétrique, réestimé tous les 21 jours (fonction `ugarchroll`).
+
+Pour un intervalle de niveau $1 - a$, la part de séances hors intervalle doit valoir $a$ (test de **Kupiec**, 1995), et les dépassements ne doivent pas se suivre (test de **Christoffersen**, 1998, couverture conditionnelle).
+
+```{r}
+#| label: intervalles
+roll <- ugarchroll(spec_final, data = r_all[-1], n.ahead = 1, n.start = length(train) - 1,
+                   refit.every = 21, refit.window = "recursive", solver = "hybrid")
+dens <- as.data.frame(roll, which = "density")
+stopifnot(nrow(dens) == length(test))
+
+# Quantile p de la loi prévue pour chaque séance (paramètres de loi propres à chaque réestimation)
+q_eg <- function(p) dens$Mu + mapply(function(s, k) qdist(loi_code, p, 0, 1, skew = s, shape = k),
+                                         dens$Skew, dens$Shape) * dens$Sigma
+
+sigma_cst <- unlist(lapply(blocs, function(b) rep(sqrt(mean(r_all[2:(min(b) - 1)]^2)), length(b))))
+
+kupiec <- function(hors, a) {
+  N <- length(hors); x <- sum(hors); pi <- x / N
+  ll <- function(p) (N - x) * log(1 - p) + ifelse(x > 0, x * log(p), 0)
+  1 - pchisq(-2 * (ll(a) - ll(pi)), 1)
+}
+christoffersen <- function(hors, a) {
+  h0 <- hors[-length(hors)]; h1 <- hors[-1]
+  n00 <- sum(!h0 & !h1); n01 <- sum(!h0 & h1); n10 <- sum(h0 & !h1); n11 <- sum(h0 & h1)
+  p01 <- n01 / max(n00 + n01, 1); p11 <- n11 / max(n10 + n11, 1); p <- (n01 + n11) / (n00 + n01 + n10 + n11)
+  lg <- function(x, q) ifelse(x > 0, x * log(q), 0)
+  lr_ind <- -2 * (lg(n00 + n10, 1 - p) + lg(n01 + n11, p) -
+                  (lg(n00, 1 - p01) + lg(n01, p01) + lg(n10, 1 - p11) + lg(n11, p11)))
+  N <- length(hors); x <- sum(hors); pi <- x / N
+  lr_uc <- -2 * ((N - x) * log(1 - a) + lg(x, a) - ((N - x) * log(1 - pi) + lg(x, pi)))
+  1 - pchisq(lr_uc + lr_ind, 2)
+}
+
+couverture <- do.call(rbind, lapply(c(0.10, 0.05, 0.01), function(a) {
+  bornes_cst <- cbind(qnorm(a / 2) * sigma_cst, qnorm(1 - a / 2) * sigma_cst)
+  bornes_eg  <- cbind(q_eg(a / 2), q_eg(1 - a / 2))
+  do.call(rbind, lapply(list(`Variance constante, normale` = bornes_cst, `EGARCH, Student asym.` = bornes_eg),
+    function(bb) {
+      hors <- r_reel < bb[, 1] | r_reel > bb[, 2]
+      c(Niveau = 100 * (1 - a), `Attendu hors (%)` = 100 * a, `Observé hors (%)` = 100 * mean(hors),
+        `Largeur moyenne (%)` = mean(bb[, 2] - bb[, 1]),
+        Kupiec = kupiec(hors, a), Christoffersen = christoffersen(hors, a))
+    })) |> as.data.frame() |> tibble::rownames_to_column("Modèle")
+}))
+tab(couverture, digits = c(0, 0, 1, 1, 2, 3, 3), row.names = FALSE,
+    col.names = c("Modèle", "Niveau (%)", "Attendu hors (%)", "Observé hors (%)", "Largeur moyenne (%)",
+                  "Kupiec (p)", "Christoffersen (p)"))
+
+# Perte QLIKE sur la variance : laquelle des deux variances prévues est la plus juste ?
+ql <- function(s2) log(s2) + r_reel^2 / s2
+dm_ql <- t.test(ql(dens$Sigma^2) - ql(sigma_cst^2))
+```
+
+```{r}
+#| label: fig-intervalles
+#| fig-cap: "Log-rendements du test et intervalles de prévision à 95 %"
+#| fig-width: 10
+#| fig-height: 4.5
+b95 <- cbind(q_eg(0.025), q_eg(0.975))
+dts <- donnees$Date[test]
+par(oma = c(1.5, 0, 0, 0), mar = c(3, 4.5, 1, 1))
+plot(dts, r_reel, type = "h", col = "grey50", ylim = range(r_reel, b95, 1.96 * sigma_cst, -1.96 * sigma_cst),
+     xlab = "", ylab = "Log-rendement (%)")
+lines(dts, b95[, 1], col = "red", lwd = 2); lines(dts, b95[, 2], col = "red", lwd = 2)
+lines(dts, -1.96 * sigma_cst, col = "blue", lty = 2); lines(dts, 1.96 * sigma_cst, col = "blue", lty = 2)
+hors <- r_reel < b95[, 1] | r_reel > b95[, 2]
+points(dts[hors], r_reel[hors], pch = 19, col = "red", cex = 0.7)
+legend("topleft", bty = "n", cex = 0.8, lwd = c(2, 1, NA), lty = c(1, 2, NA), pch = c(NA, NA, 19),
+       col = c("red", "blue", "red"),
+       legend = c("Modèle retenu (EGARCH, Student asym.)", "Variance constante, loi normale", "Hors intervalle (modèle retenu)"))
+source_fig()
+```
+
+```{r}
+#| label: couverture-chiffres
+cv <- function(mod, niv, col) couverture[couverture$Modèle == mod & couverture$Niveau == niv, col]
+```
+
+**Lecture.** L'intervalle à variance constante a **la même largeur tous les jours**. Calibré sur un apprentissage qui inclut les crises de 2011 et 2020, il est trop large pour une année de test plus calme (écart-type des rendements de `r f(vol_test)` % contre `r f(vol_appr)` % sur l'apprentissage) : à 95 %, seules `r f(cv("Variance constante, normale", 95, "Observé hors (%)"), 1)` % des séances sortent de l'intervalle au lieu de 5 %, et le test de Kupiec rejette sa couverture à 90 % et à 95 % (p = `r f(cv("Variance constante, normale", 90, "Kupiec"), 3)` et `r f(cv("Variance constante, normale", 95, "Kupiec"), 3)`). Il **surestime le risque** les jours calmes et le sous-estimerait en période agitée. L'intervalle du modèle retenu **s'élargit quand la volatilité monte et se resserre quand elle baisse** : il est plus étroit en moyenne (`r f(cv("EGARCH, Student asym.", 95, "Largeur moyenne (%)"))` % contre `r f(cv("Variance constante, normale", 95, "Largeur moyenne (%)"))` % à 95 %) et sa couverture n'est rejetée à aucun niveau, ni par Kupiec ni par Christoffersen. La perte QLIKE de la variance prévue est en moyenne `r ifelse(mean(ql(dens$Sigma^2)) < mean(ql(sigma_cst^2)), "plus faible", "plus forte")` pour le modèle retenu (p-value de Diebold-Mariano : `r fp(dm_ql$p.value)`).
+
+## Prévision à long horizon
+
+Nous prolongeons enfin la prévision **sans mise à jour**, depuis la dernière séance d'apprentissage jusqu'à la fin du test (`r h_test` séances). Pour le modèle retenu, la loi du cours futur n'a pas de forme explicite : nous simulons 5 000 trajectoires du modèle estimé.
+
+```{r}
+#| label: fig-eventail
+#| fig-cap: "Prévision du cours à partir du 26/11/2025 : modèle retenu (simulation) et rival à tendance déterministe"
+#| fig-width: 10
+#| fig-height: 5
+sim <- ugarchsim(fit_final, n.sim = h_test, m.sim = 5000, startMethod = "sample")
+chemins <- exp(y[length(y)] + apply(fitted(sim) / 100, 2, cumsum))   # cours simulés
+quant <- apply(chemins, 1, quantile, probs = c(0.025, 0.10, 0.5, 0.90, 0.975))
+
+fc_ts <- forecast(fit_ts, xreg = length(y) + 1:h_test, level = 95)
+
+avant <- tail(train, 250)
+par(oma = c(1.5, 0, 0, 0), mar = c(3, 4.5, 1, 1))
+plot(donnees$Date[c(avant, test)], donnees$Close[c(avant, test)], type = "n",
+     ylim = range(quant, donnees$Close[c(avant, test)], exp(fc_ts$lower)), xlab = "", ylab = "Points")
+polygon(c(dts, rev(dts)), c(quant[1, ], rev(quant[5, ])), col = adjustcolor("red", 0.12), border = NA)
+polygon(c(dts, rev(dts)), c(quant[2, ], rev(quant[4, ])), col = adjustcolor("red", 0.22), border = NA)
+lines(dts, quant[3, ], col = "red", lwd = 2)
+lines(dts, exp(fc_ts$mean), col = "darkgreen", lwd = 2, lty = 2)
+lines(dts, exp(fc_ts$lower), col = "darkgreen", lty = 3); lines(dts, exp(fc_ts$upper), col = "darkgreen", lty = 3)
+lines(donnees$Date[c(avant, test)], donnees$Close[c(avant, test)], lwd = 1.5)
+abline(v = donnees$Date[min(test)], lty = 3, col = "grey40")
+legend("topleft", bty = "n", cex = 0.8,
+       legend = c("Observé", "Modèle retenu : médiane", "Modèle retenu : 80 % et 95 %",
+                  "Tendance déterministe : prévision et 95 %"),
+       col = c("black", "red", adjustcolor("red", 0.4), "darkgreen"), lwd = c(1.5, 2, 8, 2), lty = c(1, 1, 1, 2))
+source_fig()
+
+dans95 <- mean(P_reel >= quant[1, ] & P_reel <= quant[5, ])
+dans95_ts <- mean(P_reel >= exp(fc_ts$lower) & P_reel <= exp(fc_ts$upper))
+```
+
+**Lecture.** La médiane du modèle retenu est **plate** : c'est la marche aléatoire, sans dérive. Son éventail s'élargit comme $\sqrt{h}$ et contient le cours observé `r f(100 * dans95, 0)` % du temps à 95 %. Le rival à tendance déterministe prévoit un retour vers sa tendance et des intervalles qui cessent de s'élargir (la variance d'un processus stationnaire est bornée) : le cours observé est dans son intervalle à 95 % `r f(100 * dans95_ts, 0)` % du temps. Sur un horizon long, l'écart entre les deux hypothèses sur $d$ est donc considérable, alors qu'il est invisible à une séance.
+
+# Conclusion
+
+**Modèle retenu et validé.** Le log-prix du FTSE 100 suit un **ARIMA(0,1,0) sans dérive à innovations EGARCH(1,1) de loi de Student asymétrique**. Chaque étape de Box et Jenkins a été menée jusqu'au bout :
+
+1. **Identification** : le log-prix est I(1). Le désaccord entre tests de racine unitaire a été examiné plutôt qu'ignoré : rejet fragile de l'ADF, Zivot-Andrews biaisé par le krach de 2020, KPSS univoque, absence de sur-différenciation. Les log-rendements n'ont pas d'autocorrélation significative une fois appliquées des bandes robustes.
+2. **Estimation** : le BIC désigne la marche aléatoire ; les ARMA retenus par l'AIC, dont l'ARIMA(3,1,4) du projet, sont sur-paramétrés (racines AR et MA qui se simplifient). L'inférence des ARMA faibles, valable sous hétéroscédasticité conditionnelle, élargit les écarts-types d'environ `r f(100 * (median(coef_faible$Ratio) - 1), 0)` % et ne rend aucun terme significatif. L'ARFIMA ne l'emporte pas au BIC : l'anti-persistance détectée par le Whittle local ne concerne que les basses fréquences.
+3. **Validation** : les résidus sont un bruit blanc faible (Ljung-Box robuste, portmanteau de Francq-Roy-Zakoïan, ratio de variance, tests de sur-ajustement, stabilité par sous-période), mais pas un bruit blanc fort. L'équation EGARCH rend les résidus standardisés i.i.d. et conformes à la loi supposée. Seule réserve : une instabilité des paramètres sur 16 ans (test de Nyblom), traitée par une réestimation mensuelle.
+4. **Prévision** : aucun des `r length(candidats) - 1` ARIMA concurrents, ni l'`r nom_farima`, ni le rival à tendance déterministe, ne prévoit le cours mieux que la marche aléatoire de façon significative. Le modèle retenu fournit des intervalles dont la couverture est correcte et une variance prévue significativement meilleure que la variance constante (QLIKE, p = `r fp(dm_ql$p.value)`).
+
+**Ce que cela signifie.** Le cours du FTSE 100 est **imprévisible en moyenne** à partir de son seul passé, ce qui est cohérent avec la forme faible de l'efficience des marchés. Ce qui se prévoit, c'est son **risque** : l'ampleur et l'asymétrie des mouvements à venir. Un modèle univarié plus complexe en moyenne n'est pas « meilleur » : il ajuste du bruit. Toute amélioration de la prévision ponctuelle devra venir d'**information extérieure** (modèles multivariés, variables macroéconomiques), et devra elle aussi battre la marche aléatoire au sens de Diebold-Mariano et de Clark-West.
+
+**Limites.**
+
+- La période de test (un an) est relativement calme : 250 séances donnent peu de puissance pour départager des modèles proches.
+- Le Whittle local et l'estimation GPH détectent un léger retour à la moyenne aux basses fréquences ($d$ négatif), sur toutes les sous-périodes, alors que les ratios de variance ne sont pas significatifs. Il ne concerne pas l'horizon d'une séance, mais pourrait mériter une étude à horizon de plusieurs mois.
+- La rupture de 2020 est traitée par le modèle de volatilité (choc temporaire de variance) et non par une variable d'intervention.
+
+# Références {.unnumbered}
+
+- Andrews, D. (1991). Heteroskedasticity and autocorrelation consistent covariance matrix estimation. *Econometrica*, 59, 817-858.
+- Andrews, D. et Monahan, J. (1992). An improved heteroskedasticity and autocorrelation consistent covariance matrix estimator. *Econometrica*, 60, 953-966.
+- Boubacar Maïnassara, Y., Esstafa, Y. et Saussereau, B. (2021). Estimating FARIMA models with uncorrelated but non-independent error terms. *Statistical Inference for Stochastic Processes*, 24, 549-608.
+- Bollerslev, T. (1986). Generalized autoregressive conditional heteroskedasticity. *Journal of Econometrics*, 31, 307-327.
+- Bollerslev, T. et Wooldridge, J. (1992). Quasi-maximum likelihood estimation and inference in dynamic models with time-varying covariances. *Econometric Reviews*, 11, 143-172.
+- Box, G. et Jenkins, G. (1976). *Time Series Analysis: Forecasting and Control*. Holden-Day.
+- Christoffersen, P. (1998). Evaluating interval forecasts. *International Economic Review*, 39, 841-862.
+- Clark, T. et West, K. (2007). Approximately normal tests for equal predictive accuracy in nested models. *Journal of Econometrics*, 138, 291-311.
+- Diebold, F. et Mariano, R. (1995). Comparing predictive accuracy. *Journal of Business and Economic Statistics*, 13, 253-263.
+- Dolado, J., Jenkinson, T. et Sosvilla-Rivero, S. (1990). Cointegration and unit roots. *Journal of Economic Surveys*, 4, 249-273.
+- Elliott, G., Rothenberg, T. et Stock, J. (1996). Efficient tests for an autoregressive unit root. *Econometrica*, 64, 813-836.
+- Engle, R. (1982). Autoregressive conditional heteroscedasticity with estimates of the variance of United Kingdom inflation. *Econometrica*, 50, 987-1007.
+- Engle, R. et Ng, V. (1993). Measuring and testing the impact of news on volatility. *Journal of Finance*, 48, 1749-1778.
+- Franses, P. H. et Haldrup, N. (1994). The effects of additive outliers on tests for unit roots and cointegration. *Journal of Business and Economic Statistics*, 12, 471-478.
+- Fernández, C. et Steel, M. (1998). On Bayesian modeling of fat tails and skewness. *Journal of the American Statistical Association*, 93, 359-371.
+- Francq, C., Roy, R. et Zakoïan, J.-M. (2005). Diagnostic checking in ARMA models with uncorrelated errors. *Journal of the American Statistical Association*, 100, 532-544.
+- Francq, C. et Zakoïan, J.-M. (1998). Estimating linear representations of nonlinear processes. *Journal of Statistical Planning and Inference*, 68, 145-165.
+- Francq, C. et Zakoïan, J.-M. (2019). *GARCH Models: Structure, Statistical Inference and Financial Applications*, 2e éd. Wiley.
+- Geweke, J. et Porter-Hudak, S. (1983). The estimation and application of long memory time series models. *Journal of Time Series Analysis*, 4, 221-238.
+- Glosten, L., Jagannathan, R. et Runkle, D. (1993). On the relation between the expected value and the volatility of the nominal excess return on stocks. *Journal of Finance*, 48, 1779-1801.
+- Granger, C. et Joyeux, R. (1980). An introduction to long-memory time series models and fractional differencing. *Journal of Time Series Analysis*, 1, 15-29.
+- Guerrero, V. (1993). Time-series analysis supported by power transformations. *Journal of Forecasting*, 12, 37-48.
+- Harvey, D., Leybourne, S. et Newbold, P. (1997). Testing the equality of prediction mean squared errors. *International Journal of Forecasting*, 13, 281-291.
+- Hosking, J. (1981). Fractional differencing. *Biometrika*, 68, 165-176.
+- Kupiec, P. (1995). Techniques for verifying the accuracy of risk measurement models. *Journal of Derivatives*, 3, 73-84.
+- Kwiatkowski, D., Phillips, P., Schmidt, P. et Shin, Y. (1992). Testing the null hypothesis of stationarity against the alternative of a unit root. *Journal of Econometrics*, 54, 159-178.
+- Lee, J. et Strazicich, M. (2003). Minimum Lagrange multiplier unit root test with two structural breaks. *Review of Economics and Statistics*, 85, 1082-1089.
+- Lo, A. et MacKinlay, C. (1988). Stock market prices do not follow random walks: evidence from a simple specification test. *Review of Financial Studies*, 1, 41-66.
+- Lobato, I., Nankervis, J. et Savin, N. (2001). Testing for autocorrelation using a modified Box-Pierce Q test. *International Economic Review*, 42, 187-205.
+- Nelson, D. (1991). Conditional heteroskedasticity in asset returns: a new approach. *Econometrica*, 59, 347-370.
+- Nyblom, J. (1989). Testing for the constancy of parameters over time. *Journal of the American Statistical Association*, 84, 223-230.
+- Pesaran, M. H. et Timmermann, A. (1992). A simple nonparametric test of predictive performance. *Journal of Business and Economic Statistics*, 10, 461-465.
+- Robinson, P. (1995). Gaussian semiparametric estimation of long range dependence. *Annals of Statistics*, 23, 1630-1661.
+- Robinson, P. et Henry, M. (1999). Long and short memory conditional heteroskedasticity in estimating the memory parameter of levels. *Econometric Theory*, 15, 299-336.
+- Zivot, E. et Andrews, D. (1992). Further evidence on the great crash, the oil-price shock, and the unit-root hypothesis. *Journal of Business and Economic Statistics*, 10, 251-270.

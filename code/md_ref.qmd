@@ -1,0 +1,202 @@
+---
+title: "Modèles de référence"
+subtitle: "Séries temporelles avancées – Projet FTSE 100"
+author: ""
+date: today
+lang: fr
+format:
+  html:
+    toc: true
+    number-sections: false
+    code-fold: false
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+```{r}
+#| label: setup
+#| include: false
+library(readr)
+library(dplyr)
+library(timeDate)  # jours fériés de la place de Londres
+library(tseries)   # tests de stationnarité (ADF, KPSS)
+library(rugarch)   # modèles GARCH
+library(fracdiff)  # mémoire longue (FARIMA)
+
+# Données produites par pretraitement.qmd
+dossier <- Find(dir.exists, c("code/données", "projet/code/données", "données"))
+donnees <- read_csv(file.path(dossier, "ftse100_pretraite.csv"), show_col_types = FALSE)
+
+ftse <- donnees |>
+  select(Date, Close) |>
+  mutate(
+    Log_Prix      = log(Close),
+    Rendement     = (Close - lag(Close)) / lag(Close),
+    Log_Rendement = 100 * (Log_Prix - lag(Log_Prix))
+  )
+
+# Découpe apprentissage et test
+h_test <- 250
+n      <- nrow(ftse)
+train  <- 1:(n - h_test)        # positions des lignes d'apprentissage
+test   <- (n - h_test + 1):n    # positions des 250 dernières lignes
+appr   <- ftse[train, ]         # échantillon d'apprentissage
+
+# Prévisions de tous les modèles (une colonne par modèle) : importées ici, complétées en fin de fichier
+fichier_prev <- file.path(dossier, "previsions.csv")   # créé par exploration.qmd
+stopifnot("previsions.csv est introuvable : rendre d'abord exploration.qmd" = file.exists(fichier_prev))
+previsions <- read_csv(fichier_prev, show_col_types = FALSE)
+stopifnot(identical(previsions$Date, ftse$Date[test]))
+```
+
+# Modèles de référence
+
+**Pourquoi ?** Avant de construire des modèles, nous fixons un **seuil à battre** pour chacune des deux choses à prévoir, le **cours** et la **volatilité**. Un modèle plus complexe n'est utile que s'il prévoit mieux qu'une règle très simple.
+
+## Prix : marche aléatoire
+
+**Rappel.** Le log-prix n'étant pas stationnaire, nous avons retenu $d = 1$. Le modèle le plus simple est alors la marche aléatoire :
+
+$$
+\log P_t = \log P_{t-1} + \varepsilon_t
+$$
+
+où $\varepsilon_t = r_t$ est imprévisible en moyenne. La meilleure prévision du cours de demain est alors le cours d'aujourd'hui (nous ne retenons pas de dérive) :
+
+$$
+\hat P_t = P_{t-1}
+$$
+
+### Prévision et erreurs
+
+La marche aléatoire n'a aucun paramètre à estimer. Chaque jour du test, elle prévoit la clôture à partir de la séance précédente (prévision à un pas). Avec $e_t = P_t - \hat P_t$ :
+
+$$
+MAE = \frac{1}{h} \sum_t |e_t|
+\qquad
+MSE = \frac{1}{h} \sum_t e_t^2
+\qquad
+RMSE = \sqrt{MSE}
+$$
+
+```{r}
+# Erreurs de prévision, réutilisables pour les autres modèles
+erreurs <- function(reel, prevu) {
+  e <- reel - prevu
+  c(MAE  = mean(abs(e)),
+    MSE  = mean(e^2),
+    RMSE = sqrt(mean(e^2)),
+    MAPE = 100 * mean(abs(e) / reel))  # en %
+}
+
+prev_ma <- ftse$Close[test - 1]        # cours de la veille
+perf_ma <- erreurs(ftse$Close[test], prev_ma)
+round(perf_ma, 2)
+
+# Volatilité des log-rendements sur les deux périodes
+c(apprentissage = sd(ftse$Log_Rendement[train], na.rm = TRUE),
+  test          = sd(ftse$Log_Rendement[test]))
+```
+
+```{r}
+#| fig-width: 10
+#| fig-height: 4
+par(oma = c(1.5, 0, 0, 0))  # place pour la source
+# 125 séances (environ 6 mois) avant le test, puis les 250 séances du test
+fenetre <- (min(test) - 125):max(test)
+
+plot(ftse$Date[fenetre], ftse$Close[fenetre], type = "l",
+     main = "Cours observé et marche aléatoire sur le test",
+     xlab = "", ylab = "Points")
+lines(ftse$Date[test], prev_ma, col = "red", lty = 2)
+abline(v = ftse$Date[min(test)], col = "grey50", lty = 3)  # début du test
+legend("topleft", legend = c("Observé", "Prévu (test)", "Début du test"),
+       col = c("black", "red", "grey50"), lty = c(1, 2, 3), bty = "n")
+mtext("Source : Données FTSE 100, Yahoo Finance", side = 1, outer = TRUE, line = 0, adj = 1, cex = 0.8, col = "grey40")
+```
+
+**Conclusion.** Sur la période de test, la marche aléatoire se trompe en moyenne de **59 points** (MAE), soit environ **0,56 %** du niveau de l'indice, avec un RMSE de **79 points**. Sur le graphique, la courbe prévue semble coller à la courbe observée, mais elle ne fait que la **reproduire avec un jour de retard** : elle n'anticipe aucun mouvement. Ces valeurs sont le **seuil à battre**. La période de test étant plus calme que l'apprentissage, les erreurs pourraient être plus fortes en période agitée.
+
+## Volatilité : variance des 20 derniers jours (A revoir full claude)
+
+La marche aléatoire ne dit rien sur l'**ampleur** des mouvements. Le second repère prévoit la variance du jour par la moyenne des carrés des 20 séances précédentes (environ un mois), les rendements étant exprimés en % et leur moyenne supposée nulle :
+
+$$
+\hat\sigma_t^2 = \frac{1}{20} \sum_{i=1}^{20} r_{t-i}^2
+$$
+
+La variance réelle n'étant pas observée, nous l'approchons par $r_t^2$. Les deux erreurs sont à **minimiser** :
+
+$$
+QLIKE = \frac{1}{h} \sum_t \left( \log \hat\sigma_t^2 + \frac{r_t^2}{\hat\sigma_t^2} \right)
+\qquad
+MSE = \frac{1}{h} \sum_t \left( r_t^2 - \hat\sigma_t^2 \right)^2
+$$
+
+**Que mesure le QLIKE ?** C'est une mesure d'erreur pour les prévisions de variance, comme le RMSE pour les prix : **plus elle est petite, mieux c'est**. Pour un jour donné, la perte est la plus faible quand la variance prévue est égale à $r_t^2$. Les deux termes jouent en sens inverse : $r_t^2 / \hat\sigma_t^2$ **explose** quand on prévoit trop bas, $\log \hat\sigma_t^2$ **augmente** quand on prévoit trop haut. Par exemple, un jour où le rendement vaut 1 % :
+
+| Volatilité prévue  | Perte du jour | Lecture                             |
+|--------------------|---------------|-------------------------------------|
+| 0,5 % (trop basse) | 2,61          | sous-estimer l'agitation coûte cher |
+| **1 % (juste)**    | **1,00**      | le minimum                          |
+| 2 % (trop haute)   | 1,64          | surestimer coûte moins              |
+
+Contrairement au MSE, que les journées extrêmes dominent, le QLIKE **pénalise plus la sous-estimation** du risque que sa surestimation, ce qui correspond au souci réel : ne pas être pris au dépourvu un jour agité.
+
+La **couverture** est la part des jours où $|r_t| \leq 1{,}96 \, \hat\sigma_t$ ; elle devrait être proche de 95 % si la loi normale convenait.
+
+```{r}
+rdt <- ftse$Log_Rendement         # log-rendements en %, alignés sur les lignes de ftse
+
+# Variance prévue pour chaque jour du test, à partir des 20 séances précédentes
+var_20 <- sapply(test, function(t) mean(rdt[(t - 20):(t - 1)]^2))
+
+# Erreurs de prévision de la volatilité, réutilisables pour les autres modèles
+erreurs_vol <- function(r, s2) {
+  c(QLIKE      = mean(log(s2) + r^2 / s2),
+    MSE        = mean((r^2 - s2)^2),
+    Couverture = 100 * mean(abs(r) <= 1.96 * sqrt(s2)))  # en %
+}
+
+perf_var20 <- erreurs_vol(rdt[test], var_20)
+round(perf_var20, 3)
+```
+
+```{r}
+#| fig-width: 10
+#| fig-height: 4
+par(oma = c(1.5, 0, 0, 0))  # place pour la source
+borne <- 1.96 * sqrt(var_20)
+
+plot(ftse$Date[test], rdt[test], type = "l", col = "grey50",
+     ylim = range(rdt[test], borne, -borne),
+     main = "Période de test : log-rendements et intervalle à 95 %",
+     xlab = "", ylab = "%")
+lines(ftse$Date[test],  borne, col = "red")
+lines(ftse$Date[test], -borne, col = "red")
+legend("topleft", legend = c("Observé", "Intervalle prévu"),
+       col = c("grey50", "red"), lty = 1, bty = "n")
+mtext("Source : Données FTSE 100, Yahoo Finance", side = 1, outer = TRUE, line = 0, adj = 1, cex = 0.8, col = "grey40")
+```
+
+**Conclusion.** Sur le test, ce repère obtient un **QLIKE de 0,427** et un **MSE de 0,994**, avec **90,8 %** des jours dans l'intervalle, un peu moins que les 95 % visés. Ce sont les valeurs à battre pour la volatilité.
+
+## Export des prévisions
+
+Le fichier `données/previsions.csv` (créé dans `exploration.qmd`) a été importé au début de ce fichier. Le fichier est relu juste avant d'être modifié ; la colonne de ce modèle y est ajoutée, ou remplacée si elle existe déjà, puis le fichier est réexporté. `comparaison.qmd` relit ce fichier.
+
+```{r}
+# Relecture juste avant la modification : seules les colonnes de ce modèle changent,
+# même si l'objet `previsions` en mémoire date d'une exécution précédente
+previsions <- read_csv(fichier_prev, show_col_types = FALSE)
+
+# Marche aléatoire : log-rendement prévu en % (0, puisque le cours prévu est celui de la veille)
+previsions[["Marche aléatoire"]] <- 100 * log(prev_ma / ftse$Close[test - 1])
+
+# Variance sur 20 jours : volatilité prévue (écart-type en %)
+previsions[["Variance 20 jours"]] <- sqrt(var_20)
+
+write_csv(previsions, fichier_prev)
+```

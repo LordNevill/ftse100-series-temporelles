@@ -1,0 +1,19 @@
+# Fichiers système
+.DS_Store
+__MACOSX/
+Thumbs.db
+
+# Archives (doublons du contenu du dépôt)
+*.zip
+
+# Sorties R / Quarto
+Rplots.pdf
+.Rhistory
+.RData
+.Rproj.user/
+*_files/
+*_cache/
+.quarto/
+
+# Éditeur
+.vscode/

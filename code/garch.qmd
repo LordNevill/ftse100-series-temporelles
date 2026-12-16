@@ -1,0 +1,951 @@
+---
+title: "GARCH"
+subtitle: "Séries temporelles avancées – Projet FTSE 100"
+author: ""
+date: today
+lang: fr
+format:
+  html:
+    toc: true
+    number-sections: false
+    code-fold: false
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+```{r}
+#| label: setup
+#| include: false
+library(readr)
+library(dplyr)
+library(timeDate)  # jours fériés de la place de Londres
+library(tseries)   # tests de stationnarité (ADF, KPSS)
+library(rugarch)   # modèles GARCH
+library(fracdiff)  # mémoire longue (FARIMA)
+
+# Données produites par pretraitement.qmd
+dossier <- Find(dir.exists, c("code/données", "projet/code/données", "données"))
+donnees <- read_csv(file.path(dossier, "ftse100_pretraite.csv"), show_col_types = FALSE)
+
+ftse <- donnees |>
+  select(Date, Close) |>
+  mutate(
+    Log_Prix      = log(Close),
+    Rendement     = (Close - lag(Close)) / lag(Close),
+    Log_Rendement = 100 * (Log_Prix - lag(Log_Prix))
+  )
+
+# Découpe apprentissage et test
+h_test <- 250
+n      <- nrow(ftse)
+train  <- 1:(n - h_test)        # positions des lignes d'apprentissage
+test   <- (n - h_test + 1):n    # positions des 250 dernières lignes
+appr   <- ftse[train, ]         # échantillon d'apprentissage
+
+# Prévisions de tous les modèles (une colonne par modèle) : importées ici, complétées en fin de fichier
+fichier_prev <- file.path(dossier, "previsions.csv")   # créé par exploration.qmd
+stopifnot("previsions.csv est introuvable : rendre d'abord exploration.qmd" = file.exists(fichier_prev))
+previsions <- read_csv(fichier_prev, show_col_types = FALSE)
+stopifnot(identical(previsions$Date, ftse$Date[test]))
+```
+
+## GARCH sur les log-rendements
+
+**ARCH(**$p$) : la variance conditionnelle dépend uniquement des erreurs passées au carré (ici les $r_t$, leur moyenne étant négligeable).
+
+$$
+\sigma_t^2 = \omega + \sum_{i=1}^{p} \alpha_i r_{t-i}^2
+$$
+
+**GARCH(**$p$, $q$) : la variance conditionnelle dépend des erreurs passées au carré et des variances conditionnelles passées.
+
+$$
+\sigma_t^2 = \omega + \sum_{i=1}^{p} \alpha_i r_{t-i}^2 + \sum_{j=1}^{q} \beta_j \sigma_{t-j}^2
+$$
+
+**Interprétation des paramètres.**
+
+| Paramètre | Rôle | Lecture |
+|------------------------|------------------------|------------------------|
+| $\omega$ | variance de base | un plancher : même sans choc ni mémoire, il reste une volatilité minimale |
+| $\alpha_i$ | **réaction** aux chocs | plus $\alpha_i$ est grand, plus un rendement important il y a $i$ jours augmente la volatilité d'aujourd'hui |
+| $\beta_j$ | **mémoire** | plus $\beta_j$ est grand, plus la volatilité d'aujourd'hui dépend de celle des jours précédents : elle change lentement |
+
+La somme $\sum \alpha_i + \sum \beta_j$ est la **persistance** : plus elle est proche de 1, plus un choc de volatilité s'efface lentement. Elle doit rester inférieure à 1 pour que la variance soit stationnaire ; elle revient alors vers sa valeur de long terme, $\omega \, / \, (1 - \sum \alpha_i - \sum \beta_j)$.
+
+### Test portmanteau robuste
+
+On cherche à répondre à la question : le rendement d'hier aide-t-il à prévoir celui d'aujourd'hui ? Si c'est non, alors on pourra étudier la variance.
+
+**Pourquoi vérifier l'absence d'autocorrélation ?** Un GARCH modélise la **variance** des rendements, pas leur moyenne. Il suppose donc que la moyenne ne contient plus rien à prévoir : le rendement d'hier ne doit pas aider à deviner celui d'aujourd'hui. S'il y avait de l'autocorrélation, il faudrait d'abord la modéliser (par un ARMA) ; sinon, elle perturberait l'étude de la variance. On sépare ainsi la **direction** des rendements, que l'on vérifie sans structure, de leur **agitation**, que l'on étudie ensuite.
+
+**Bruit blanc fort et bruit blanc faible.**
+
+- **Bruit blanc fort** : sans autocorrélation et **indépendants**.
+- **Bruit blanc faible** : sans autocorrélation, mais pas forcément indépendants (par exemple, leur variance peut changer).
+
+**Pourquoi ce test ?** Le test de Ljung-Box suppose un bruit blanc fort. Avec des grappes de volatilité, il risque de rejeter à tort l'absence d'autocorrélation : nous le comparons, sur l'apprentissage, à un test robuste, valable lorsque la variance change au cours du temps.
+
+Ce test conditionne aussi la suite. Un GARCH($p$, $q$) stationnaire au second ordre est un bruit blanc faible : si les log-rendements sont compatibles avec un tel bruit, nous pouvons envisager un GARCH($p$, $q$) pour les modéliser. Ses ordres s'obtiennent en estimant un **ARMA(**$\max(p,q)$, $q$) sur les log-rendements au carré, sous réserve que $E[r_t^4] < \infty$.
+
+**Rappel.** Contrairement à Ljung-Box, ce test n'exige pas des observations indépendantes. Chaque autocorrélation est rapportée à sa propre variance $\tau_k / n$, au lieu de $1/n$ (Lobato, Nankervis et Savin, 2001) :
+
+$$
+\tau_k = \frac{E\left[r_t^2 \, r_{t-k}^2\right]}{\left(E\left[r_t^2\right]\right)^2}
+\qquad
+Q^* = n \sum_{k=1}^{h} \frac{\hat\rho(k)^2}{\hat\tau_k}
+$$
+
+où $r_t$ est centré.
+
+- $H_0$ : $\rho(1) = \dots = \rho(h) = 0$.
+- $H_1$ : au moins une de ces autocorrélations est non nulle.
+
+Sous $H_0$, $Q^*$ suit approximativement une loi $\chi^2(h)$, si les $\hat\rho(k)$ sont asymptotiquement non corrélés entre eux. Nous rejetons $H_0$ si la p-value est inférieure à 0,05.
+
+```{r}
+r <- as.numeric(na.omit(appr$Log_Rendement))  # apprentissage
+
+# P-value du test portmanteau robuste jusqu'au retard h
+q_robuste <- function(x, h) {
+  x <- x - mean(x)
+  n <- length(x)
+  rho <- tau <- numeric(h)
+  for (k in 1:h) {
+    a <- x[(k + 1):n]                        # x_t
+    b <- x[1:(n - k)]                        # x_(t-k)
+    rho[k] <- sum(a * b) / sum(x^2)          # autocorrélation
+    tau[k] <- mean(a^2 * b^2) / mean(x^2)^2  # correction de variance
+  }
+  Q <- n * sum(rho^2 / tau)
+  1 - pchisq(Q, df = h)
+}
+
+retards <- c(5, 10, 20, 30)
+
+data.frame(
+  h           = retards,
+  Ljung_Box_p = sapply(retards, function(h)
+    Box.test(r, lag = h, type = "Ljung-Box")$p.value),
+  Robuste_p   = sapply(retards, function(h) q_robuste(r, h))
+)
+```
+
+**Conclusion.** Sur l'apprentissage, Ljung-Box rejette l'absence d'autocorrélation à partir de $h = 10$ (p-value de 0,001), mais le test robuste ne la rejette à aucun retard (p-values de 0,34 à 0,95) : le rejet obtenu avec Ljung-Box peut s'expliquer par la variance changeante. **Les log-rendements sont compatibles avec un bruit blanc faible**, c'est donc leur variance que nous cherchons à modéliser.
+
+### Test ARCH-LM
+
+**Pourquoi ce test ?** Un GARCH n'a de sens que si la variance dépend du passé. Le test d'Engle (ARCH-LM) le vérifie directement. On répond à la question : Y a-t-il quelque chose à modéliser dans la **variance** ? (la volatilité d'hier aide-t-elle à prévoir celle d'aujourd'hui ?)
+
+**Rappel.** On régresse $r_t^2$ (avec $r_t$ centré) sur ses $h$ premiers retards :
+
+$$
+r_t^2 = a_0 + a_1 r_{t-1}^2 + \dots + a_h r_{t-h}^2 + u_t
+$$
+
+- $H_0$ : $a_1 = \dots = a_h = 0$, pas d'effet ARCH (la variance ne dépend pas du passé).
+- $H_1$ : au moins un des $a_i$ est non nul. (au moins un retard de \$r_t\^2\$ explique \$r_t\^2\$.)
+
+La statistique est $LM = (n - h) \, R^2$, où $R^2$ est celui de cette régression. Sous $H_0$, elle suit approximativement une loi $\chi^2(h)$. Nous rejetons $H_0$ si la p-value est inférieure à 0,05.
+
+```{r}
+retards <- c(1, 5, 10, 20, 30)
+
+data.frame(
+  h           = retards,
+  Statistique = sapply(retards, function(h)
+    unname(FinTS::ArchTest(r, lags = h, demean = TRUE)$statistic)),
+  p_value     = sapply(retards, function(h)
+    FinTS::ArchTest(r, lags = h, demean = TRUE)$p.value)
+)
+```
+
+**Conclusion.** $H_0$ est rejetée à tous les retards, très nettement (p-values inférieures à $10^{-30}$) : **la variance dépend du passé**, un modèle de variance se justifie. L'ACF et la PACF des carrés, juste après, indiquent la forme de cette dépendance.
+
+### ARMA sur les log-rendements au carré
+
+#### ACF et PACF
+
+**Pourquoi ?** Si les carrés $r_t^2$ sont autocorrélés, la variance dépend du passé et un GARCH se justifie. Leur allure renseigne aussi sur les ordres à explorer.
+
+**Rappel.** Pour un ARCH($p$), c'est-à-dire un AR($p$) sur $r_t^2$, la PACF s'annule après le retard $p$. Pour un GARCH avec $q \geq 1$, soit un ARMA sur $r_t^2$, l'ACF et la PACF décroissent progressivement.
+
+**Les bornes sont indicatives** : elles supposent un bruit blanc fort.
+
+```{r}
+#| fig-width: 10
+#| fig-height: 4
+par(oma = c(1.5, 0, 0, 0))  # place pour la source
+r2 <- r^2  # log-rendements au carré (apprentissage)
+
+par(mfrow = c(1, 2), mar = c(4, 4, 3, 1))
+
+# Le retard 0 de l'ACF, égal à 1, sort du cadre
+acf(r2, lag.max = 30, ylim = c(-0.1, 0.4),
+    main = "ACF des log-rendements au carré", xlab = "Retard", ylab = "ACF")
+
+pacf(r2, lag.max = 30, ylim = c(-0.1, 0.4),
+     main = "PACF des log-rendements au carré", xlab = "Retard", ylab = "PACF")
+
+mtext("Source : Données FTSE 100, Yahoo Finance", side = 1, outer = TRUE, line = 0, adj = 1, cex = 0.8, col = "grey40")
+par(mfrow = c(1, 1))
+```
+
+**Conclusion.** Sur l'apprentissage, les 30 autocorrélations sont positives et au-dessus des bornes ; elles atteignent 0,36 au retard 3 puis diminuent lentement : **la variance dépend nettement du passé**. La PACF reste marquée sur plusieurs retards (notamment 1 à 4 et 8) sans coupure nette, ce qui oriente vers un GARCH plutôt qu'un ARCH d'ordre faible. Les bornes ne sont ici qu'indicatives, car elles supposent un bruit blanc fort.
+
+#### Grid search pour trouver $p$ et $q$
+
+**Pourquoi ?** Les graphiques ne désignent pas d'ordre précis. Nous comparons donc plusieurs ARMA sur les carrés et vérifions lesquels correspondent à un GARCH valable.
+
+**Rappel.** Un GARCH($p$, $q$), d'ordre ARCH $p$ et d'ordre GARCH $q$, s'écrit :
+
+$$
+r_t = \sigma_t \eta_t
+\qquad
+\sigma_t^2 = \omega + \sum_{i=1}^{p} \alpha_i r_{t-i}^2 + \sum_{j=1}^{q} \beta_j \sigma_{t-j}^2
+$$
+
+où les $\eta_t$ sont indépendants, de même loi, centrés et réduits. En posant $P = \max(p,q)$, $r_t^2$ suit un ARMA($P$, $q$), de coefficients AR $\phi_i$ et MA $\theta_j$, avec :
+
+$$
+\beta_j = -\theta_j
+\qquad
+\alpha_i = \phi_i - \beta_i
+$$
+
+La grille parcourt $1 \leq P \leq 5$ (une semaine de bourse) et $0 \leq q \leq P$. Un modèle est **admissible** si $\omega > 0$, $\alpha_i \geq 0$ et $\beta_j \geq 0$. Il est **non admissible** dès qu'une de ces conditions n'est pas respectée : la variance $\sigma_t^2$ ne serait alors plus garantie positive. Cela peut arriver car `arima()` estime les $\phi_i$ et $\theta_j$ sans imposer de contrainte sur les $\alpha_i$ et $\beta_j$ qu'on en déduit. Nous retenons les critères à minimiser $AIC = -2 \log L + 2k$ et $BIC = -2 \log L + k \log n$, où $k$ est le nombre de paramètres.
+
+```{r}
+r2_pct <- r^2           # log-rendements en % au carré, pour la stabilité numérique
+
+grille_r2  <- data.frame()
+modeles_r2 <- list()
+
+for (P in 1:5) {
+  for (q in 0:P) {
+    fit <- arima(r2_pct, order = c(P, 0, q), method = "ML",
+                 optim.control = list(maxit = 2000))
+    modeles_r2[[paste(P, q)]] <- fit
+
+    co    <- coef(fit)
+    phi   <- co[grep("^ar", names(co))]
+    theta <- c(co[grep("^ma", names(co))], rep(0, P - q))  # complété par des 0
+
+    beta  <- -theta                               # coefficients GARCH
+    alpha <- phi - beta                           # coefficients ARCH
+    omega <- co[["intercept"]] * (1 - sum(phi))   # intercept = moyenne
+
+    grille_r2 <- rbind(grille_r2, data.frame(
+      P = P, q = q,
+      convergence = fit$code,                     # 0 : convergence
+      AIC = AIC(fit), BIC = BIC(fit),
+      admissible = omega > 0 & all(alpha >= 0) & all(beta >= 0)
+    ))
+  }
+}
+
+table(grille_r2$convergence)
+table(grille_r2$admissible)
+
+# Tous les modèles
+head(grille_r2[order(grille_r2$AIC), ], 3)
+head(grille_r2[order(grille_r2$BIC), ], 3)
+
+# Modèles admissibles seulement
+admis <- subset(grille_r2, admissible)
+head(admis[order(admis$AIC), ], 5)
+head(admis[order(admis$BIC), ], 5)
+```
+
+**Résultats :**
+
+- Sur l'apprentissage, les 20 estimations ont convergé et **9 modèles sont admissibles**.
+- Sur l'ensemble des modèles, l'AIC et le BIC retiennent un **ARMA(5,5)**, situé au bord de la grille et **non admissible**.
+- Parmi les modèles admissibles, les deux critères retiennent un **ARMA(3,1)**.
+
+**Conclusion.** Nous retenons un ARMA(3,1) sur les carrés, soit un **GARCH(3,1)**. Étendre la grille jusqu'à 10 (vérification faite à part) n'ajoute aucun modèle admissible et ne change pas ce choix.
+
+#### Estimation du ARMA($\max(p,q)$, $q$)
+
+**Pourquoi ?** Nous examinons l'ARMA(3,1) retenu par la grille : les coefficients GARCH qu'il implique, la condition de stationnarité et ce qu'il laisse dans ses résidus.
+
+**Rappel.** Le modèle estimé sur les carrés est :
+
+$$
+r_t^2 = \omega + \sum_{i=1}^{3} \phi_i \, r_{t-i}^2 + \nu_t + \theta_1 \nu_{t-1}
+$$
+
+avec $\beta_1 = -\theta_1$, $\alpha_1 = \phi_1 - \beta_1$, $\alpha_2 = \phi_2$ et $\alpha_3 = \phi_3$. La variance est stationnaire si $\phi_1 + \phi_2 + \phi_3 < 1$. R affiche sous le nom `intercept` la moyenne $\mu$ de la série, d'où $\omega = \mu \, (1 - \phi_1 - \phi_2 - \phi_3)$.
+
+```{r}
+fit_r2 <- modeles_r2[["3 1"]]  # déjà estimé par la grille (rendements en %)
+fit_r2
+
+co    <- coef(fit_r2)
+phi   <- unname(co[c("ar1", "ar2", "ar3")])
+beta  <- -co[["ma1"]]
+alpha <- phi - c(beta, 0, 0)
+omega <- co[["intercept"]] * (1 - sum(phi))
+
+round(c(omega = omega,
+        alpha1 = alpha[1], alpha2 = alpha[2], alpha3 = alpha[3],
+        beta1 = beta,
+        somme_phi = sum(phi)), 4)
+```
+
+**Résultat :** sur l'apprentissage, tous les coefficients sont positifs et $\sum \phi_i = 0{,}739 < 1$. Le modèle est **admissible** et la condition de stationnarité est vérifiée (rendements en %) :
+
+$$
+\sigma_t^2 = 0{,}251 + 0{,}078 \, r_{t-1}^2 + 0{,}023 \, r_{t-2}^2 + 0{,}284 \, r_{t-3}^2 + 0{,}354 \, \sigma_{t-1}^2
+$$
+
+Nous testons ensuite si les résidus $\hat\nu_t$ sont sans autocorrélation, avec le test de Box-Pierce. Quatre paramètres ARMA ayant été estimés, la statistique est comparée à une loi $\chi^2(h - 4)$.
+
+```{r}
+#| fig-width: 10
+#| fig-height: 4
+par(oma = c(1.5, 0, 0, 0))  # place pour la source
+nu <- as.numeric(residuals(fit_r2))
+
+retards <- c(5, 10, 20, 30)
+
+data.frame(
+  h            = retards,
+  Box_Pierce_p = sapply(retards, function(h)
+    Box.test(nu, lag = h, type = "Box-Pierce", fitdf = 4)$p.value)
+)
+
+acf(nu, lag.max = 30, ylim = c(-0.15, 0.25),
+    main = "ACF des résidus de l'ARMA(3,1)", xlab = "Retard", ylab = "ACF")
+mtext("Source : Données FTSE 100, Yahoo Finance", side = 1, outer = TRUE, line = 0, adj = 1, cex = 0.8, col = "grey40")
+```
+
+**Conclusion.** Box-Pierce rejette l'absence d'autocorrélation à tous les retards examinés (p-values inférieures à 0,001), avec des pics notamment aux retards 5, 8 et 11, ce qui suggère que **l'ARMA ne capte pas toute la dépendance des carrés**. Ce test suppose toutefois un bruit blanc fort, alors que $\nu_t$ a une variance changeante : son rejet est à interpréter avec prudence. Les coefficients et les écarts-types obtenus ici restent indicatifs ; le modèle sera jugé sur le GARCH estimé directement.
+
+### Estimation du GARCH($p$, $q$)
+
+**Pourquoi ?** L'ARMA sur les carrés a servi à identifier les ordres. Nous estimons maintenant le **GARCH(3,1)** directement sur les log-rendements, puis vérifions ses hypothèses.
+
+**Rappel.**
+
+$$
+r_t = \sigma_t \eta_t
+\qquad
+\sigma_t^2 = \omega + \alpha_1 r_{t-1}^2 + \alpha_2 r_{t-2}^2 + \alpha_3 r_{t-3}^2 + \beta_1 \sigma_{t-1}^2
+$$
+
+- Les paramètres sont estimés par **quasi-maximum de vraisemblance** : la vraisemblance est calculée comme si $\eta_t$ suivait une loi normale, et les écarts-types « robustes » restent valables si ce n'est pas le cas.
+- Il faut $\omega > 0$, $\alpha_i \geq 0$, $\beta_1 \geq 0$ et, pour la stationnarité au second ordre, $\alpha_1 + \alpha_2 + \alpha_3 + \beta_1 < 1$.
+
+Le modèle ne contient pas de moyenne : nous vérifions d'abord que celle des log-rendements n'est pas significativement différente de zéro.
+
+```{r}
+r_pct <- r  # log-rendements en % (apprentissage)
+
+t.test(r_pct)$p.value  # H0 : moyenne nulle
+
+spec_31 <- ugarchspec(
+  variance.model     = list(model = "sGARCH", garchOrder = c(3, 1)),
+  mean.model         = list(armaOrder = c(0, 0), include.mean = FALSE),
+  distribution.model = "norm"
+)
+fit_31 <- ugarchfit(spec_31, data = r_pct, solver = "hybrid")
+
+convergence(fit_31)                       # 0 : l'optimisation a convergé
+round(fit_31@fit$robust.matcoef, 4)       # coefficients, écarts-types robustes
+persistence(fit_31)                       # somme des alpha et beta
+```
+
+**Résultats** (apprentissage) :
+
+- La moyenne n'est pas significativement différente de zéro (p-value de 0,36).
+- $\alpha_1 = 0{,}148$ et $\beta_1 = 0{,}789$ sont significatifs, et la persistance de $0{,}944 < 1$ assure la stationnarité.
+- $\alpha_2$ (nul) et $\alpha_3 = 0{,}007$ (non significatif) **n'apportent rien** au modèle : on pourrait donc estimer un **GARCH(1,1)**, plus simple.
+
+#### Validation du GARCH(3,1)
+
+Les résidus standardisés $\hat z_t = r_t / \hat\sigma_t$ estiment $\eta_t$. Si le modèle est adapté, ni $\hat z_t$ ni $\hat z_t^2$ ne doivent présenter d'autocorrélation. Pour $\hat z_t^2$, nous retirons $p + q = 4$ degrés de liberté : c'est une approximation usuelle, les p-values sont donc indicatives.
+
+```{r}
+z <- as.numeric(residuals(fit_31, standardize = TRUE))
+
+retards <- c(5, 10, 20, 30)
+
+data.frame(
+  h    = retards,
+  z_p  = sapply(retards, function(h)
+    Box.test(z, lag = h, type = "Box-Pierce")$p.value),
+  z2_p = sapply(retards, function(h)
+    Box.test(z^2, lag = h, type = "Box-Pierce", fitdf = 4)$p.value)
+)
+
+jarque.bera.test(z)                      # H0 : loi normale
+c(asymetrie    = mean((z - mean(z))^3) / sd(z)^3,
+  aplatissement = mean((z - mean(z))^4) / sd(z)^4)
+
+# Moment d'ordre 4 (condition du GARCH(1,1), approchée car alpha2 et alpha3 ~ 0)
+co    <- coef(fit_31)
+kappa <- mean(z^4) / mean(z^2)^2         # E[eta^4] estimé
+unname((persistence(fit_31))^2 + (kappa - 1) * co["alpha1"]^2)
+```
+
+```{r}
+#| fig-width: 10
+#| fig-height: 4
+par(oma = c(1.5, 0, 0, 0))  # place pour la source
+par(mfrow = c(1, 2), mar = c(4, 4, 3, 1))
+
+plot(appr$Date[-1], as.numeric(sigma(fit_31)), type = "l",
+     main = "Volatilité conditionnelle estimée", xlab = "", ylab = "%")
+
+qqnorm(z, main = "QQ-plot des résidus standardisés")
+qqline(z, col = "red")
+
+mtext("Source : Données FTSE 100, Yahoo Finance", side = 1, outer = TRUE, line = 0, adj = 1, cex = 0.8, col = "grey40")
+par(mfrow = c(1, 1))
+```
+
+#### **Conclusion.**
+
+- **Résidus** $\hat z_t$ : aucune autocorrélation détectée (p-values d'au moins 0,45).
+- **Carrés** $\hat z_t^2$ : pas de rejet aux retards 10, 20 et 30 (p-values d'au moins 0,35), mais un rejet au retard 5 (0,026). La dépendance de la variance est **en grande partie captée**.
+- **Moment d'ordre 4** : la quantité vaut 0,98, inférieure à 1, ce qui est compatible avec $E[r_t^4] < \infty$, mais proche de la limite.
+- **Loi** : la normalité est rejetée (asymétrie de $-0{,}46$, aplatissement de 4,9). Le QQ-plot montre des queues épaisses, surtout à gauche (fortes baisses).
+
+**Faut-il alors abandonner la loi normale ?** Non, pas pour estimer la variance. Estimer un GARCH en supposant une loi normale, même quand elle ne correspond pas aux données, s'appelle le **quasi-maximum de vraisemblance** : on maximise la vraisemblance **comme si** les chocs $\eta_t$ étaient normaux, sans que ce soit vrai. Le « quasi » signale que la loi utilisée est une approximation, pas la vraie loi. Les **paramètres de variance** ($\omega$, $\alpha_i$, $\beta_1$) restent corrects, car ils décrivent l'évolution de la volatilité et non la forme des chocs ; les écarts-types « robustes » restent valables. Ce qui est **faux avec la loi normale, c'est le risque dans les queues** : les quantiles et les intervalles, que nous corrigerons plus loin avec une loi de Student asymétrique.
+
+Le GARCH(3,1) est **globalement satisfaisant**. Comme $\alpha_2$ et $\alpha_3$ n'apportent rien, nous le comparerons au **GARCH(1,1)**.
+
+#### Prévision sur le test
+
+Les paramètres restent ceux estimés sur l'apprentissage ; chaque jour du test, $\hat\sigma_t$ est calculée à partir des rendements jusqu'à la veille. La référence est la variance des 20 séances précédentes.
+
+```{r}
+#| fig-width: 12
+#| fig-height: 4.5
+par(oma = c(1.5, 0, 0, 0))  # place pour la source
+# Même modèle, paramètres figés, appliqué à toute la série
+spec_fixe <- spec_31
+setfixed(spec_fixe) <- as.list(coef(fit_31))
+
+rdt       <- ftse$Log_Rendement         # log-rendements en %, alignés sur les lignes de ftse
+filtre_31 <- ugarchfilter(spec_fixe, data = as.numeric(na.omit(rdt)),
+                          n.old = length(train) - 1)   # taille de l'apprentissage
+
+# test - 1 : la série des rendements débute à la 2e séance
+var_31 <- as.numeric(sigma(filtre_31))[test - 1]^2
+
+# Référence : variance des 20 séances précédentes
+var_20 <- sapply(test, function(t) mean(rdt[(t - 20):(t - 1)]^2))
+
+dates     <- ftse$Date[test]
+borne_31  <- 1.96 * sqrt(var_31)
+borne_20  <- 1.96 * sqrt(var_20)
+
+par(mfrow = c(1, 2), mar = c(4, 4, 3, 1))
+
+# Gauche : volatilité prévue contre ampleur observée
+plot(dates, abs(rdt[test]), type = "h", col = "grey60",
+     main = "Volatilité prévue", xlab = "", ylab = "%")
+lines(dates, sqrt(var_31), col = "red", lwd = 2)
+lines(dates, sqrt(var_20), col = "blue", lty = 2, lwd = 1.5)
+legend("topright", legend = c("Observé |r|", "GARCH(3,1)", "Variance sur 20 jours"),
+       col = c("grey60", "red", "blue"), lty = c(1, 1, 2), bty = "n", cex = 0.85)
+
+# Droite : rendements et intervalles de prévision à 95 %
+plot(dates, rdt[test], type = "l", col = "grey60",
+     ylim = range(rdt[test], borne_31, -borne_31, borne_20, -borne_20) - c(1.4, 0),
+     main = "Rendements et intervalles à 95 %", xlab = "", ylab = "%")
+lines(dates,  borne_31, col = "red", lwd = 2)
+lines(dates, -borne_31, col = "red", lwd = 2)
+lines(dates,  borne_20, col = "blue", lty = 2)
+lines(dates, -borne_20, col = "blue", lty = 2)
+legend("bottomleft", legend = c("Observé", "GARCH(3,1)", "Variance sur 20 jours"),
+       col = c("grey60", "red", "blue"), lty = c(1, 1, 2), bty = "n", cex = 0.85)
+
+mtext("Source : Données FTSE 100, Yahoo Finance", side = 1, outer = TRUE, line = 0, adj = 1, cex = 0.8, col = "grey40")
+par(mfrow = c(1, 1))
+```
+
+##### Interprétation
+
+**Volatilité prévue (gauche).** Le GARCH(3,1) et la variance sur 20 jours suivent la même évolution, avec une volatilité plus élevée en mars-avril 2026 (environ 1,3 %) puis plus basse ensuite. Le GARCH **réagit plus vite** à la forte baisse de début mars et **descend moins bas** que la référence (il reste au-dessus de 0,5 % cet automne, contre 0,3 % pour la variance sur 20 jours).
+
+**Rendements et intervalles (droite).** Les rendements restent presque toujours dans la bande à 95 % : **94,4 % des jours** pour le GARCH, contre **90,8 %** pour la variance sur 20 jours. La bande du GARCH s'élargit dès les journées agitées de mars-avril et reste un peu plus large en période calme.
+
+### Estimation du GARCH(1,1)
+
+**Pourquoi ?** Dans le GARCH(3,1), $\alpha_2$ et $\alpha_3$ n'apportent rien. Le GARCH(1,1) est le même modèle avec $\alpha_2 = \alpha_3 = 0$ : nous l'estimons pour le comparer au GARCH(3,1).
+
+**Rappel.**
+
+$$
+r_t = \sigma_t \eta_t
+\qquad
+\sigma_t^2 = \omega + \alpha_1 r_{t-1}^2 + \beta_1 \sigma_{t-1}^2
+$$
+
+avec $\omega > 0$, $\alpha_1 \geq 0$, $\beta_1 \geq 0$ et, pour la stationnarité au second ordre, $\alpha_1 + \beta_1 < 1$. L'estimation est faite par quasi-maximum de vraisemblance, comme pour le GARCH(3,1).
+
+```{r}
+spec_11 <- ugarchspec(
+  variance.model     = list(model = "sGARCH", garchOrder = c(1, 1)),
+  mean.model         = list(armaOrder = c(0, 0), include.mean = FALSE),
+  distribution.model = "norm"
+)
+fit_11 <- ugarchfit(spec_11, data = r_pct, solver = "hybrid")
+
+convergence(fit_11)                       # 0 : l'optimisation a convergé
+round(fit_11@fit$robust.matcoef, 4)       # coefficients, écarts-types robustes
+persistence(fit_11)                       # somme des alpha et beta
+
+# Comparaison avec le GARCH(3,1) : critères par observation, à minimiser
+round(cbind(`GARCH(3,1)` = infocriteria(fit_31)[c("Akaike", "Bayes"), 1],
+            `GARCH(1,1)` = infocriteria(fit_11)[c("Akaike", "Bayes"), 1]), 4)
+```
+
+**Résultats** (apprentissage) :
+
+- Les trois paramètres sont significatifs : $\alpha_1 = 0{,}151$, $\beta_1 = 0{,}795$ et $\omega = 0{,}049$. La persistance de $0{,}946 < 1$ assure la stationnarité.
+- Les critères sont proches de ceux du GARCH(3,1) (AIC de 2,5053 contre 2,5065 ; BIC de 2,5100 contre 2,5143) : avec deux paramètres de moins, le GARCH(1,1) fait aussi bien.
+
+#### Validation du GARCH(1,1)
+
+Si le modèle est bon, les résidus standardisés se comportent comme un bruit blanc fort : nous le vérifions sur $\hat z_t$ et sur $\hat z_t^2$. Même démarche que pour le GARCH(3,1) ; pour $\hat z_t^2$, nous retirons cette fois $p + q = 2$ degrés de liberté. Nous ajoutons deux contrôles : l'**asymétrie** de la variance (une baisse augmente-t-elle davantage la volatilité qu'une hausse ?) et la **stabilité** des paramètres dans le temps.
+
+```{r}
+z_11 <- as.numeric(residuals(fit_11, standardize = TRUE))
+
+retards <- c(5, 10, 20, 30)
+
+data.frame(
+  h    = retards,
+  z_p  = sapply(retards, function(h)
+    Box.test(z_11, lag = h, type = "Box-Pierce")$p.value),
+  z2_p = sapply(retards, function(h)
+    Box.test(z_11^2, lag = h, type = "Box-Pierce", fitdf = 2)$p.value)
+)
+
+jarque.bera.test(z_11)                   # H0 : loi normale
+c(asymetrie    = mean((z_11 - mean(z_11))^3) / sd(z_11)^3,
+  aplatissement = mean((z_11 - mean(z_11))^4) / sd(z_11)^4)
+
+# Moment d'ordre 4 : condition (alpha + beta)^2 + (kappa - 1) alpha^2 < 1
+co_11    <- coef(fit_11)
+kappa_11 <- mean(z_11^4) / mean(z_11^2)^2   # E[eta^4] estimé
+unname((co_11["alpha1"] + co_11["beta1"])^2 + (kappa_11 - 1) * co_11["alpha1"]^2)
+```
+
+```{r}
+signbias(fit_11)   # H0 : pas d'asymétrie non captée par le modèle
+nyblom(fit_11)     # stabilité des paramètres : statistique < valeur critique
+```
+
+```{r}
+#| fig-width: 10
+#| fig-height: 4
+par(oma = c(1.5, 0, 0, 0))  # place pour la source
+par(mfrow = c(1, 2), mar = c(4, 4, 3, 1))
+
+plot(appr$Date[-1], as.numeric(sigma(fit_11)), type = "l",
+     main = "Volatilité conditionnelle estimée", xlab = "", ylab = "%")
+
+qqnorm(z_11, main = "QQ-plot des résidus standardisés")
+qqline(z_11, col = "red")
+
+mtext("Source : Données FTSE 100, Yahoo Finance", side = 1, outer = TRUE, line = 0, adj = 1, cex = 0.8, col = "grey40")
+par(mfrow = c(1, 1))
+```
+
+##### Conclusion
+
+- **Résidus** $\hat z_t$ : aucune autocorrélation détectée (p-values d'au moins 0,45).
+- **Carrés** $\hat z_t^2$ : aucun rejet à aucun retard (p-values d'au moins 0,17), alors que le GARCH(3,1) était rejeté au retard 5. La dépendance de la variance est bien captée.
+- **Moment d'ordre 4** : la quantité vaut 0,985, inférieure à 1, mais très proche de la limite.
+- **Loi** : la normalité est rejetée (asymétrie de $-0{,}46$, aplatissement de 4,9), comme pour le GARCH(3,1).
+- **Asymétrie** : le test de biais de signe rejette (p-value conjointe inférieure à 0,001) : les baisses augmentent davantage la volatilité que les hausses, ce que ce modèle symétrique ne capte pas. C'est la motivation de l'EGARCH et du GJR-GARCH.
+- **Stabilité** : la stabilité conjointe des paramètres n'est pas rejetée (statistique de Nyblom de 0,81, inférieure à la valeur critique de 1,01 à 5 %). Seul $\beta_1$ dépasse de peu sa valeur critique à 5 % (0,49 contre 0,47), pas celle à 1 % (0,75).
+
+Le GARCH(1,1) est **plus simple et mieux validé** que le GARCH(3,1).
+
+#### Prévision sur le test
+
+Mêmes principes que pour le GARCH(3,1) : paramètres figés, prévision à un jour.
+
+```{r}
+#| fig-width: 12
+#| fig-height: 4.5
+par(oma = c(1.5, 0, 0, 0))  # place pour la source
+# Même modèle, paramètres figés, appliqué à toute la série
+spec_fixe_11 <- spec_11
+setfixed(spec_fixe_11) <- as.list(coef(fit_11))
+
+filtre_11 <- ugarchfilter(spec_fixe_11, data = as.numeric(na.omit(rdt)),
+                          n.old = length(train) - 1)   # taille de l'apprentissage
+
+# test - 1 : la série des rendements débute à la 2e séance
+var_11   <- as.numeric(sigma(filtre_11))[test - 1]^2
+borne_11 <- 1.96 * sqrt(var_11)
+
+par(mfrow = c(1, 2), mar = c(4, 4, 3, 1))
+
+# Gauche : volatilité prévue contre ampleur observée
+plot(dates, abs(rdt[test]), type = "h", col = "grey60",
+     main = "Volatilité prévue", xlab = "", ylab = "%")
+lines(dates, sqrt(var_11), col = "red", lwd = 2)
+lines(dates, sqrt(var_20), col = "blue", lty = 2, lwd = 1.5)
+legend("topright", legend = c("Observé |r|", "GARCH(1,1)", "Variance sur 20 jours"),
+       col = c("grey60", "red", "blue"), lty = c(1, 1, 2), bty = "n", cex = 0.85)
+
+# Droite : rendements et intervalles de prévision à 95 %
+plot(dates, rdt[test], type = "l", col = "grey60",
+     ylim = range(rdt[test], borne_11, -borne_11, borne_20, -borne_20) - c(1.4, 0),
+     main = "Rendements et intervalles à 95 %", xlab = "", ylab = "%")
+lines(dates,  borne_11, col = "red", lwd = 2)
+lines(dates, -borne_11, col = "red", lwd = 2)
+lines(dates,  borne_20, col = "blue", lty = 2)
+lines(dates, -borne_20, col = "blue", lty = 2)
+legend("bottomleft", legend = c("Observé", "GARCH(1,1)", "Variance sur 20 jours"),
+       col = c("grey60", "red", "blue"), lty = c(1, 1, 2), bty = "n", cex = 0.85)
+
+mtext("Source : Données FTSE 100, Yahoo Finance", side = 1, outer = TRUE, line = 0, adj = 1, cex = 0.8, col = "grey40")
+par(mfrow = c(1, 1))
+```
+
+#### Comparaison des prévisions de volatilité
+
+```{r}
+#| fig-width: 12
+#| fig-height: 4.5
+par(oma = c(1.5, 0, 0, 0))  # place pour la source
+par(mfrow = c(1, 2), mar = c(4, 4, 3, 1))
+
+# Gauche : volatilité prévue contre ampleur observée
+plot(dates, abs(rdt[test]), type = "h", col = "grey60",
+     main = "Volatilité prévue", xlab = "", ylab = "%")
+lines(dates, sqrt(var_31), col = "red", lwd = 3)
+lines(dates, sqrt(var_11), col = "darkgreen", lty = 3, lwd = 2)
+lines(dates, sqrt(var_20), col = "blue", lty = 2, lwd = 1.5)
+legend("topright", legend = c("Observé |r|", "GARCH(3,1)", "GARCH(1,1)", "Variance sur 20 jours"),
+       col = c("grey60", "red", "darkgreen", "blue"), lty = c(1, 1, 3, 2), lwd = c(1, 3, 2, 1.5),
+       bty = "n", cex = 0.85)
+
+# Droite : rendements et intervalles de prévision à 95 %
+plot(dates, rdt[test], type = "l", col = "grey60",
+     ylim = range(rdt[test], borne_31, -borne_31, borne_20, -borne_20) - c(1.9, 0),
+     main = "Rendements et intervalles à 95 %", xlab = "", ylab = "%")
+lines(dates,  borne_31, col = "red", lwd = 3)
+lines(dates, -borne_31, col = "red", lwd = 3)
+lines(dates,  borne_11, col = "darkgreen", lty = 3, lwd = 2)
+lines(dates, -borne_11, col = "darkgreen", lty = 3, lwd = 2)
+lines(dates,  borne_20, col = "blue", lty = 2)
+lines(dates, -borne_20, col = "blue", lty = 2)
+legend("bottomleft", legend = c("Observé", "GARCH(3,1)", "GARCH(1,1)", "Variance sur 20 jours"),
+       col = c("grey60", "red", "darkgreen", "blue"), lty = c(1, 1, 3, 2), lwd = c(1, 3, 2, 1.5),
+       bty = "n", cex = 0.85)
+
+mtext("Source : Données FTSE 100, Yahoo Finance", side = 1, outer = TRUE, line = 0, adj = 1, cex = 0.8, col = "grey40")
+par(mfrow = c(1, 1))
+```
+
+### GARCH(1,1) avec une loi de Student asymétrique
+
+#### La loi normale n'est pas idéale
+
+Les résidus standardisés du GARCH(1,1) à loi normale s'écartent de cette loi (normalité rejetée, asymétrie de $-0{,}46$, aplatissement de 4,9). Nous regardons où se situe l'écart.
+
+```{r}
+n_z <- length(z_11)
+
+# Résidus extrêmes du modèle à loi normale, de chaque côté
+data.frame(
+  seuil    = c("z < -3", "z > 3"),
+  observes = c(sum(z_11 < -3), sum(z_11 > 3)),
+  attendus = round(n_z * pnorm(-3), 1)        # sous loi normale
+)
+
+# Part des résidus au-delà du quantile à 1 % (1 % attendu de chaque côté)
+c(gauche = mean(z_11 < qnorm(0.01)), droite = mean(z_11 > qnorm(0.99)))
+```
+
+Les fortes baisses sont **beaucoup plus fréquentes** que ne le prévoit la loi normale : 28 résidus sous $-3$ contre 5 attendus, et 2,0 % des résidus sous le quantile à 1 %, soit deux fois trop. La queue de droite est moins touchée (1,0 % au-delà du quantile à 99 %). Une loi de **Student asymétrique** règle à la fois l'épaisseur des queues (paramètre de forme) et l'asymétrie.
+
+#### Estimation
+
+**Rappel.** Le modèle de variance est inchangé, $\sigma_t^2 = \omega + \alpha_1 r_{t-1}^2 + \beta_1 \sigma_{t-1}^2$ ; seule la loi de $\eta_t$ change, avec deux paramètres supplémentaires : la **forme** (plus elle est petite, plus les queues sont épaisses) et l'**asymétrie** (inférieure à 1, la queue de gauche est la plus lourde). Les paramètres sont estimés par maximum de vraisemblance avec cette loi.
+
+```{r}
+spec_11s <- ugarchspec(
+  variance.model     = list(model = "sGARCH", garchOrder = c(1, 1)),
+  mean.model         = list(armaOrder = c(0, 0), include.mean = FALSE),
+  distribution.model = "sstd"
+)
+fit_11s <- ugarchfit(spec_11s, data = r_pct, solver = "hybrid")
+
+convergence(fit_11s)                      # 0 : l'optimisation a convergé
+round(fit_11s@fit$robust.matcoef, 4)      # coefficients, écarts-types robustes
+persistence(fit_11s)                      # somme des alpha et beta
+
+# Comparaison avec la loi normale : critères par observation, à minimiser
+round(cbind(`Normale`             = infocriteria(fit_11)[c("Akaike", "Bayes"), 1],
+            `Student asymétrique` = infocriteria(fit_11s)[c("Akaike", "Bayes"), 1]), 4)
+```
+
+**Résultats** (apprentissage) :
+
+- Tous les paramètres sont significatifs. La forme vaut 5,85 (des queues comparables à celles d'une Student à environ 6 degrés de liberté) et l'asymétrie 0,88, **inférieure à 1** : la queue de gauche est plus lourde.
+- $\hat\alpha_1 = 0{,}139$ et $\hat\beta_1 = 0{,}826$ changent peu ; la persistance passe à 0,964.
+- Les critères s'améliorent nettement (AIC de 2,4456 contre 2,5053 ; BIC de 2,4535 contre 2,5100).
+
+#### Validation
+
+La loi estimée est-elle compatible avec les résidus, et que devient la queue de gauche ?
+
+```{r}
+z_11s <- as.numeric(residuals(fit_11s, standardize = TRUE))
+
+retards <- c(5, 10, 20, 30)
+
+data.frame(
+  h    = retards,
+  z_p  = sapply(retards, function(h)
+    Box.test(z_11s, lag = h, type = "Box-Pierce")$p.value),
+  z2_p = sapply(retards, function(h)
+    Box.test(z_11s^2, lag = h, type = "Box-Pierce", fitdf = 2)$p.value)
+)
+
+# Adéquation de la loi (H0 : la loi estimée convient)
+adequation <- rbind(Normale             = gof(fit_11,  c(20, 40))[, 3],
+                    `Student asymétrique` = gof(fit_11s, c(20, 40))[, 3])
+colnames(adequation) <- c("20 classes", "40 classes")
+signif(adequation, 2)
+
+# Quantiles de la loi supposée pour les chocs
+co_s    <- coef(fit_11s)
+niveaux <- c(0.01, 0.025, 0.975, 0.99)
+quantiles <- rbind(Normale             = qnorm(niveaux),
+                   `Student asymétrique` = qdist("sstd", p = niveaux, mu = 0, sigma = 1,
+                                                skew = co_s["skew"], shape = co_s["shape"]))
+colnames(quantiles) <- paste(100 * niveaux, "%")
+round(quantiles, 2)
+
+# Part des résidus sous le quantile à 1 % (1 % attendu)
+q01 <- qdist("sstd", p = 0.01, mu = 0, sigma = 1, skew = co_s["skew"], shape = co_s["shape"])
+c(normale             = mean(z_11  < qnorm(0.01)),
+  student_asymetrique = mean(z_11s < q01))
+```
+
+```{r}
+#| fig-width: 10
+#| fig-height: 4
+par(oma = c(1.5, 0, 0, 0))  # place pour la source
+par(mfrow = c(1, 2), mar = c(4, 4, 3, 1))
+
+qqnorm(z_11, main = "Loi normale")
+qqline(z_11, col = "red")
+
+proba <- ppoints(length(z_11s))
+plot(qdist("sstd", p = proba, mu = 0, sigma = 1, skew = co_s["skew"], shape = co_s["shape"]),
+     sort(z_11s), main = "Student asymétrique",
+     xlab = "Theoretical Quantiles", ylab = "Sample Quantiles")
+abline(0, 1, col = "red")
+
+mtext("Source : Données FTSE 100, Yahoo Finance", side = 1, outer = TRUE, line = 0, adj = 1, cex = 0.8, col = "grey40")
+par(mfrow = c(1, 1))
+```
+
+**Résultats :**
+
+- **Résidus** : aucune autocorrélation de $\hat z_t$ ni de $\hat z_t^2$ (p-values d'au moins 0,09).
+- **Loi** : la loi de Student asymétrique **n'est pas rejetée** (p-values de 0,63 et 0,50), alors que la loi normale l'était nettement. Sur le QQ-plot, les points suivent la droite, y compris à gauche ; seuls les derniers points à droite restent en dessous (la loi prévoit des hausses extrêmes un peu plus fortes que celles observées).
+- **Queue de gauche** : le quantile à 1 % passe de $-2{,}33$ à $-2{,}77$, et la part des résidus en dessous revient à 1,05 % au lieu de 2,0 %. L'intervalle à 95 % n'est plus symétrique : de $-2{,}13$ à $+1{,}86$ écarts-types, au lieu de $\pm 1{,}96$.
+
+#### Prévision sur le test
+
+Les paramètres restent ceux estimés sur l'apprentissage, comme pour la loi normale. Nous comparons les deux GARCH(1,1) : la volatilité prévue, puis les intervalles à 95 %, qui se déduisent de la loi des chocs.
+
+```{r}
+#| fig-width: 12
+#| fig-height: 4.5
+par(oma = c(1.5, 0, 0, 0))  # place pour la source
+# Mêmes paramètres figés que pour la loi normale, avec la loi de Student asymétrique
+spec_fixe_11s <- spec_11s
+setfixed(spec_fixe_11s) <- as.list(coef(fit_11s))
+
+filtre_11s <- ugarchfilter(spec_fixe_11s, data = as.numeric(na.omit(rdt)),
+                           n.old = length(train) - 1)   # taille de l'apprentissage
+
+vol_11s <- as.numeric(sigma(filtre_11s))[test - 1]   # loi de Student asymétrique
+vol_11  <- sqrt(var_11)                              # loi normale, calculée plus haut
+
+# Intervalle à 95 % : quantiles de la loi estimée, donc asymétriques
+bas_11s  <- qdist("sstd", p = 0.025, mu = 0, sigma = 1,
+                  skew = co_s["skew"], shape = co_s["shape"]) * vol_11s
+haut_11s <- qdist("sstd", p = 0.975, mu = 0, sigma = 1,
+                  skew = co_s["skew"], shape = co_s["shape"]) * vol_11s
+
+par(mfrow = c(1, 2), mar = c(4, 4, 3, 1))
+
+# Gauche : volatilité prévue contre ampleur observée
+plot(dates, abs(rdt[test]), type = "h", col = "grey60",
+     main = "Volatilité prévue", xlab = "", ylab = "%")
+lines(dates, vol_11,  col = "red", lwd = 3)
+lines(dates, vol_11s, col = "darkgreen", lty = 2, lwd = 2)
+legend("topright", legend = c("Observé |r|", "Loi normale", "Student asymétrique"),
+       col = c("grey60", "red", "darkgreen"), lty = c(1, 1, 2), lwd = c(1, 3, 2),
+       bty = "n", cex = 0.85)
+
+# Droite : rendements et intervalles de prévision à 95 %
+plot(dates, rdt[test], type = "l", col = "grey60",
+     ylim = range(rdt[test], borne_11, -borne_11, bas_11s, haut_11s) - c(1.4, 0),
+     main = "Rendements et intervalles à 95 %", xlab = "", ylab = "%")
+lines(dates,  borne_11, col = "red", lwd = 3)
+lines(dates, -borne_11, col = "red", lwd = 3)
+lines(dates, bas_11s,  col = "darkgreen", lty = 2, lwd = 2)
+lines(dates, haut_11s, col = "darkgreen", lty = 2, lwd = 2)
+legend("bottomleft", legend = c("Observé", "Loi normale", "Student asymétrique"),
+       col = c("grey60", "red", "darkgreen"), lty = c(1, 1, 2), lwd = c(1, 3, 2),
+       bty = "n", cex = 0.85)
+
+mtext("Source : Données FTSE 100, Yahoo Finance", side = 1, outer = TRUE, line = 0, adj = 1, cex = 0.8, col = "grey40")
+par(mfrow = c(1, 1))
+```
+
+```{r}
+r_test <- rdt[test]
+
+data.frame(
+  Loi = c("Normale", "Student asymétrique"),
+  `Jours dans l'intervalle à 95 %` = c(100 * mean(abs(r_test) <= borne_11),
+                                       100 * mean(r_test >= bas_11s & r_test <= haut_11s)),
+  `Jours sous le quantile à 1 % (2,5 attendus)` = c(sum(r_test < qnorm(0.01) * vol_11),
+                                                     sum(r_test < q01 * vol_11s)),
+  check.names = FALSE
+)
+
+# Les deux volatilités prévues sont presque identiques
+c(correlation        = cor(vol_11, vol_11s),
+  ecart_absolu_moyen = mean(abs(vol_11s - vol_11)))   # en points de %
+```
+
+**Résultats :**
+
+- **La volatilité prévue ne change pratiquement pas** : corrélation de 0,997 entre les deux, écart moyen de 0,012 point.
+- **Ce qui change, c'est la mesure du risque** : l'intervalle à 95 % de la loi de Student asymétrique est plus large vers le bas et plus étroit vers le haut, et le quantile à 1 % n'est franchi qu'une fois en 250 jours (6 fois avec la loi normale, pour 2,5 attendues). La couverture à 95 % reste la même, vers 94 %. Sur 250 jours, peu de jours extrêmes permettent de juger les queues : ce résultat est indicatif.
+
+### Conclusion sur les GARCH
+
+**Démarche.** La grille sur les carrés a proposé un GARCH(3,1). Son estimation directe montre que $\alpha_2$ (nul) et $\alpha_3$ (0,007, non significatif) n'apportent rien : nous l'avons comparé au GARCH(1,1), qui en est la version simplifiée.
+
+**Tableau récapitulatif.** Les quatre modèles, sur l'apprentissage (estimation et validation) puis sur le test (prévision à un jour de la variance). Le QLIKE est une mesure d'erreur sur la variance prévue, à minimiser (voir `md_ref.qmd`). Le test de Diebold-Mariano compare, jour par jour, la perte QLIKE de chaque modèle à celle de la variance sur 20 jours ($H_0$ : même précision).
+
+```{r}
+r_test  <- rdt[test]
+var_11s <- vol_11s^2
+
+modeles <- c("Variance 20 jours", "GARCH(3,1) normale", "GARCH(1,1) normale", "GARCH(1,1) Student asym.")
+vars    <- list(var_20, var_31, var_11, var_11s)
+
+# Intervalles à 95 % : loi normale pour les trois premiers, loi estimée pour le dernier
+bas   <- list(-1.96 * sqrt(var_20), -1.96 * sqrt(var_31), -1.96 * sqrt(var_11), bas_11s)
+haut  <- list( 1.96 * sqrt(var_20),  1.96 * sqrt(var_31),  1.96 * sqrt(var_11), haut_11s)
+# Quantile à 1 % de la loi supposée, appliqué à l'écart-type prévu
+bas01 <- list(qnorm(0.01) * sqrt(var_20), qnorm(0.01) * sqrt(var_31),
+              qnorm(0.01) * sqrt(var_11), q01 * sqrt(var_11s))
+
+qlike <- function(s2) log(s2) + r_test^2 / s2
+
+# Plus petite p-value de Box-Pierce sur les carrés des résidus standardisés, retards 5 à 30
+p_min <- function(z, ddl) min(sapply(c(5, 10, 20, 30), function(h)
+  Box.test(z^2, lag = h, type = "Box-Pierce", fitdf = ddl)$p.value))
+
+fmt_p   <- function(p) ifelse(p < 0.001, "< 0.001", sprintf("%.3f", p))
+tiret   <- "—"
+ajustes <- list(fit_31, fit_11, fit_11s)
+
+comparaison <- rbind(
+  "Paramètres estimés"       = c(0, sapply(ajustes, function(f) length(coef(f)))),
+  "Persistance"              = c(tiret, sprintf("%.3f", sapply(ajustes, persistence))),
+  "AIC (par observation)"    = c(tiret, sprintf("%.4f", sapply(ajustes, function(f) infocriteria(f)["Akaike", 1]))),
+  "BIC (par observation)"    = c(tiret, sprintf("%.4f", sapply(ajustes, function(f) infocriteria(f)["Bayes", 1]))),
+  "Résidus au carré : plus petite p-value" =
+    c(tiret, fmt_p(c(p_min(z, 4), p_min(z_11, 2), p_min(z_11s, 2)))),
+  "Adéquation de la loi (p-value)" =
+    c(tiret, fmt_p(c(gof(fit_31, c(20, 40))[1, 3], gof(fit_11, c(20, 40))[1, 3],
+                     gof(fit_11s, c(20, 40))[1, 3]))),
+  "QLIKE (période de test)" = sprintf("%.4f", sapply(vars, function(v) mean(qlike(v)))),
+  "MSE (période de test)"   = sprintf("%.4f", sapply(vars, function(v) mean((r_test^2 - v)^2))),
+  "Jours dans l'intervalle à 95 %" =
+    sprintf("%.1f %%", sapply(1:4, function(i) 100 * mean(r_test >= bas[[i]] & r_test <= haut[[i]]))),
+  "Jours sous le quantile à 1 % (2,5 attendus)" =
+    sapply(1:4, function(i) sum(r_test < bas01[[i]])),
+  "Diebold-Mariano contre la référence (p-value)" =
+    c(tiret, fmt_p(sapply(vars[-1], function(v) t.test(qlike(v) - qlike(var_20))$p.value)))
+)
+colnames(comparaison) <- modeles
+knitr::kable(comparaison, align = "r")
+
+# Écart maximal entre les volatilités prévues du GARCH(1,1) et du GARCH(3,1), en points de %
+max(abs(sqrt(var_11) - sqrt(var_31)))
+```
+
+```{r}
+# Volatilité estimée maximale sur l'apprentissage (GARCH(1,1) à loi normale)
+vol_app <- as.numeric(sigma(fit_11))
+j       <- which.max(vol_app)
+
+data.frame(
+  Date                             = appr$Date[-1][j],
+  `Volatilité estimée (%)`         = round(vol_app[j], 2),
+  `Log-rendement de la veille (%)` = round(r_pct[j - 1], 1),
+  check.names = FALSE
+)
+```
+
+**Lecture du tableau.**
+
+- **Référence contre GARCH** : les trois GARCH ont un QLIKE plus faible (de 0,377 à 0,379, contre 0,427) et des intervalles mieux calibrés (94 % des jours dans l'intervalle, contre 91 %). **Aucune de ces différences n'est significative** (p-values de Diebold-Mariano de 0,30 à 0,33).
+- **GARCH(3,1) contre GARCH(1,1)** : ils sont quasiment identiques sur tous les indicateurs du test, et le GARCH(1,1) est mieux validé sur les carrés des résidus (plus petite p-value de 0,166 contre 0,026).
+- **Loi normale contre Student asymétrique** : la volatilité prévue change peu, mais la loi n'est plus rejetée (p-value de 0,63 contre moins de 0,001) et la queue de gauche est correcte (1 jour sous le quantile à 1 % contre 6, pour 2,5 attendus).
+
+**Pourquoi nous préférons le GARCH(1,1).**
+
+- **Plus simple** : 3 paramètres au lieu de 5. Dans le GARCH(3,1), $\alpha_2$ est nul et $\alpha_3$ non significatif, et les critères d'information sont voisins (AIC de 2,5053 contre 2,5065 ; BIC de 2,5100 contre 2,5143) : le GARCH(1,1) fait aussi bien avec moins de paramètres.
+- **Mieux validé** : les résidus $\hat z_t^2$ ne sont rejetés à aucun retard (p-values d'au moins 0,17), alors que le GARCH(3,1) l'était au retard 5 (0,026).
+- **Mêmes prévisions** : sur le test, les deux modèles ont un QLIKE quasi identique (0,3786 et 0,3784), et leurs volatilités prévues diffèrent d'au plus 0,01 point.
+- **Plus lisible** : $\hat\alpha_1$ mesure la réaction aux chocs, $\hat\beta_1$ la mémoire de la volatilité, et leur somme la persistance.
+
+**La loi normale ne convient pas, la loi de Student asymétrique corrige l'essentiel.** Avec la loi normale, les fortes baisses étaient deux fois trop fréquentes (2,0 % des résidus sous le quantile à 1 %). Avec la loi de Student asymétrique, l'AIC passe de 2,5053 à 2,4456, la loi n'est plus rejetée (p-values de 0,63 et 0,50) et la queue de gauche est correcte (1,05 %). Le risque de forte baisse, **sous-estimé** par la loi normale, est donc mieux mesuré. Sur le test, la loi ne change pas la **volatilité prévue** (corrélation de 0,997), mais le quantile à 1 % n'est franchi qu'une fois en 250 jours au lieu de 6 (2,5 attendues) : la loi corrige la mesure du risque, pas la prévision de la volatilité.
+
+**Ce que les modèles apportent.** La volatilité est prévisible alors que le sens des rendements ne l'est pas. Sur le test, le GARCH à loi normale obtient un meilleur QLIKE que la variance des 20 derniers jours (0,3784 contre 0,4271) et 94,4 % des jours dans l'intervalle à 95 %, contre 90,8 % (tableau ci-dessus). **Cet écart n'est pas significatif** (p-value de Diebold-Mariano de 0,33) : l'intérêt du GARCH tient surtout à son cadre cohérent, qui se prolonge à plusieurs jours et se généralise.
+
+**Limites.**
+
+- **Les chocs ne sont pas anticipés.** Même avec des queues épaisses, la volatilité n'augmente qu'**après** un événement extrême : 5,2 % le 13 mars 2020, au lendemain d'une chute de 11,5 %. Une crise soudaine reste une surprise.
+- **L'asymétrie de la volatilité n'est pas captée.** Le test de biais de signe rejette pour le modèle à loi normale (p-value inférieure à 0,001) : une baisse augmente davantage la volatilité qu'une hausse. La loi de Student corrige la forme des chocs, pas cette réaction, qui relève de l'EGARCH ou du GJR-GARCH.
+- **Un test court** : 250 jours contiennent peu d'événements extrêmes, la comparaison des queues sur le test est donc indicative.
+- **Quelques fragilités** : le moment d'ordre 4 du modèle à loi normale (0,985) est proche de 1, et $\beta_1$ dépasse de peu sa valeur critique de stabilité à 5 %.
+
+**Pistes.** EGARCH ou GJR-GARCH avec une loi de Student asymétrique.
+
+**En résumé**, le GARCH(1,1) à loi de Student asymétrique décrit bien la volatilité et le risque de baisse en temps normal ; il ne prévoit pas les crises, et ne tient pas compte de l'effet de levier.
+
+## Export des prévisions
+
+Le fichier `données/previsions.csv` (créé dans `exploration.qmd`) a été importé au début de ce fichier. Le fichier est relu juste avant d'être modifié ; la colonne de ce modèle y est ajoutée, ou remplacée si elle existe déjà, puis le fichier est réexporté. `comparaison.qmd` relit ce fichier.
+
+```{r}
+# Volatilité prévue (écart-type en %)
+
+# Relecture juste avant la modification : seules les colonnes de ce modèle changent,
+# même si l'objet `previsions` en mémoire date d'une exécution précédente
+previsions <- read_csv(fichier_prev, show_col_types = FALSE)
+
+previsions[["GARCH(3,1)"]] <- sqrt(var_31)
+previsions[["GARCH(1,1)"]] <- sqrt(var_11)
+previsions[["GARCH(1,1) Student asym."]] <- vol_11s
+
+write_csv(previsions, fichier_prev)
+```

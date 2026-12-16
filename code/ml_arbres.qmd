@@ -1,0 +1,1123 @@
+---
+title: "Prévision multivariée du FTSE 100 par arbres de décision"
+subtitle: "CART, forêt aléatoire et XGBoost : protocole, hyperparamètres, estimation, validation, explicabilité, prévision"
+author: ""
+date: today
+lang: fr
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+    code-fold: true
+    code-summary: "Code"
+    code-tools: true
+    embed-resources: true
+    fig-align: center
+execute:
+  warning: false
+  message: false
+---
+
+```{r}
+#| label: setup
+#| include: false
+suppressPackageStartupMessages({
+  library(readr)       # import
+  library(dplyr)       # manipulation
+  library(rpart)       # CART
+  library(ranger)      # forêt aléatoire
+  library(xgboost)     # gradient boosting
+  library(forecast)    # Diebold-Mariano
+  library(tseries)     # ADF, KPSS
+  library(lmtest)      # tests de Wald
+  library(sandwich)    # variances robustes (White, Newey-West)
+  library(parallel)    # recherche des hyperparamètres en parallèle
+  library(knitr)
+})
+set.seed(42)
+options(knitr.kable.NA = "—")
+coeurs <- max(1, min(6, detectCores() - 1))
+
+# --- Données : fichiers produits par pretraitement.qmd et variables.qmd -----
+lire <- function(f) read_csv(Find(file.exists, c(file.path("donnees", f), file.path("code/donnees", f))),
+                             show_col_types = FALSE)
+prix <- lire("ftse100_pretraite.csv") |> select(Date, Close) |> arrange(Date)
+aux  <- lire("ftse100_variables.csv") |> arrange(Date)
+stopifnot(identical(prix$Date, aux$Date))
+
+n      <- nrow(prix)
+h_test <- 250
+train  <- 1:(n - h_test)          # séances d'apprentissage
+test   <- (n - h_test + 1):n      # 250 dernières séances
+
+r_all <- c(NA, 100 * diff(log(prix$Close)))      # cible : log-rendement en %, r_all[t] = 100 (log P_t - log P_{t-1})
+vars  <- setdiff(names(aux), "Date")
+X     <- rbind(NA, as.matrix(aux[vars])[-n, ])   # ligne t : variables connues à la clôture de t-1
+complet <- complete.cases(X) & !is.na(r_all)
+app   <- train[complet[train]]                   # apprentissage utilisable
+stopifnot(all(complet[test]))
+
+noms <- c(r_gbpusd = "Livre/dollar (rendement)", z_gpr = "Risque géopolitique (z)",
+          d_vix = "Variation du VIX", var20_us = "Taux US 10 ans (var. 20 j)",
+          var20_uk = "SONIA (var. 20 j)", ecart_z = "Écart S&P 500 − FTSE (z)",
+          ecart_mm5 = "Écart à la MM 5 j", ecart_mm20 = "Écart à la MM 20 j",
+          ecart_mmp5 = "Écart à la MMP 5 j", ecart_mmp20 = "Écart à la MMP 20 j",
+          rsi_14 = "RSI 14 j")
+techniques <- c("ecart_mm5", "ecart_mm20", "ecart_mmp5", "ecart_mmp20", "rsi_14")
+
+# --- Couleurs : une couleur fixe par modèle (palette catégorielle de référence, ordre fixe)
+coul <- c(`Marche aléatoire` = "#666666", `Moyenne historique` = "#9c9c9c", MCO = "#257de0",
+          CART = "#f47230", `Forêt aléatoire` = "#00b894", XGBoost = "#f2a600")
+bleus <- c("#cce3fd", "#9dc8f7", "#6aabf1", "#338ced", "#2370cd", "#1757ac", "#0e3d7e")
+
+# --- Mise en forme -----------------------------------------------------------
+f   <- function(x, d = 2) formatC(x, format = "f", digits = d, decimal.mark = ",", big.mark = " ")
+fp  <- function(p) ifelse(is.na(p), "—", ifelse(p < 0.001, "< 0,001", f(p, 3)))
+pct <- function(x, d = 1) paste0(f(100 * x, d), " %")
+tab <- function(x, ...) kable(x, format.args = list(decimal.mark = ",", big.mark = " "), ...)
+source_fig <- function() mtext("Source : FTSE 100, S&P 500, VIX (Yahoo Finance) ; FRED ; AI-GPR (Iacoviello) ; calculs des auteurs",
+                               side = 1, outer = TRUE, line = 0, adj = 1, cex = 0.7, col = "grey40")
+
+# --- Tests réutilisés --------------------------------------------------------
+# Portmanteau robuste à l'hétéroscédasticité conditionnelle (Lobato, Nankervis et Savin, 2001)
+lb_robuste <- function(x, h) {
+  x <- x - mean(x); N <- length(x)
+  rho <- tau <- numeric(h)
+  for (k in 1:h) {
+    a <- x[(k + 1):N]; b <- x[1:(N - k)]
+    rho[k] <- sum(a * b) / sum(x^2)
+    tau[k] <- mean(a^2 * b^2) / mean(x^2)^2
+  }
+  1 - pchisq(N * sum(rho^2 / tau), df = h)
+}
+# Diebold-Mariano avec correction de Harvey, Leybourne et Newbold (bilatéral)
+dm_p <- function(e1, e2) dm.test(e1, e2, h = 1, power = 2)$p.value
+# Clark-West (2007) contre la prévision nulle, unilatéral, variance de Newey-West
+cw_p <- function(y, prev) {
+  fcw <- y^2 - ((y - prev)^2 - prev^2)
+  m <- lm(fcw ~ 1)
+  as.numeric(1 - pnorm(coef(m) / sqrt(NeweyWest(m, lag = 4, prewhite = FALSE))))
+}
+# Pesaran-Timmermann (1992) : taux de bon sens et p-value unilatérale
+pesaran_timmermann <- function(obs, prev) {
+  N <- length(obs); py <- mean(obs > 0); px <- mean(prev > 0)
+  if (px %in% c(0, 1)) return(c(mean(sign(obs) == sign(prev)), NA))
+  ps <- py * px + (1 - py) * (1 - px); taux <- mean(sign(obs) == sign(prev))
+  v <- ps * (1 - ps) / N
+  w <- (2 * py - 1)^2 * px * (1 - px) / N + (2 * px - 1)^2 * py * (1 - py) / N +
+       4 * py * px * (1 - py) * (1 - px) / N^2
+  c(taux, 1 - pnorm((taux - ps) / sqrt(v - w)))
+}
+```
+
+::: {.callout-note appearance="simple"}
+## Résumé
+
+- **Question.** Les variables de marché et macroéconomiques de la veille permettent-elles de prévoir le rendement du FTSE 100 du jour mieux que la marche aléatoire, modèle retenu par l'analyse univariée ? Et des modèles non linéaires (arbres) font-ils mieux qu'une régression linéaire ?
+- **Méthode.** Trois familles d'arbres (CART, forêt aléatoire, XGBoost) sont réglées par **validation croisée respectant l'ordre du temps** (six années de validation successives), estimées, validées, puis expliquées (importance par permutation hors échantillon, effets locaux accumulés, valeurs de Shapley). Le test (250 dernières séances) n'est utilisé qu'à la fin.
+- **Résultats.** Voir la conclusion (@sec-conclusion), dont tous les chiffres sont calculés dans le document.
+:::
+
+# Cadre et protocole
+
+## La question et la cible
+
+Nous cherchons à prévoir, à la clôture de la séance $t-1$, le **log-rendement** du FTSE 100 de la séance $t$ :
+
+$$r_t = 100\,(\log P_t - \log P_{t-1}) = g(x_{t-1}) + \varepsilon_t,$$
+
+où $x_{t-1}$ est le vecteur des 11 variables explicatives connues à la clôture de $t-1$ et $g$ une fonction inconnue, linéaire ou non. Le cours prévu s'en déduit par $\hat P_t = P_{t-1}\,e^{\hat r_t / 100}$.
+
+**Pourquoi le rendement et pas le cours ?** Deux raisons.
+
+1. Le log-prix est intégré d'ordre 1 (document univarié) ; le rendement est stationnaire. Apprendre une relation stable n'a de sens que sur une série stationnaire.
+2. Un arbre **ne peut pas extrapoler** : sa prévision est une moyenne de valeurs vues pendant l'apprentissage. Il ne peut donc jamais prévoir un cours supérieur au plus haut cours de l'apprentissage.
+
+```{r}
+#| label: extrapolation
+max_app   <- max(prix$Close[train])
+part_au_dessus <- mean(prix$Close[test] > max_app)
+```
+
+Sur le test, `r pct(part_au_dessus, 0)` des cours de clôture dépassent le plus haut de l'apprentissage (`r f(max_app, 0)` points) : un arbre appliqué au cours serait mécaniquement biaisé. Sur le rendement, la question ne se pose pas.
+
+## Les variables explicatives
+
+Ce sont les 11 variables communes du projet (fichier `donnees/ftse100_variables.csv`, construit dans `variables.qmd`). La ligne de la séance $t-1$ sert à prévoir $r_t$.
+
+| Variable | Contenu | Effet attendu sur $r_t$ |
+|---|---|---|
+| `r_gbpusd` | rendement de la livre contre le dollar | négatif : une livre forte réduit la valeur en livres des revenus étrangers |
+| `z_gpr` | risque géopolitique (AI-GPR), écart standardisé | négatif ou nul ; plutôt sur la volatilité |
+| `d_vix` | variation logarithmique du VIX | négatif : la peur à Wall Street après la clôture de Londres |
+| `var20_us`, `var20_uk` | variations sur 20 séances du taux US à 10 ans et du SONIA | ambigu |
+| `ecart_z` | rendement standardisé du S&P 500 moins celui du FTSE | positif : rattrapage de Wall Street |
+| `ecart_mm5`, `ecart_mm20`, `ecart_mmp5`, `ecart_mmp20` | écart du cours à ses moyennes mobiles simples et pondérées | tendance (positif) ou retour à la moyenne (négatif) |
+| `rsi_14` | RSI à 14 séances | idem |
+
+**Pas de fuite d'information.** Toutes les variables de la ligne $t-1$ sont connues avant l'ouverture de Londres en $t$. Un point mérite d'être noté : Wall Street ferme à 21 h, heure de Londres, soit 4 h 30 après le FTSE. La variation du VIX et l'écart S&P 500 − FTSE de la séance $t-1$ contiennent donc des nouvelles américaines **postérieures** à la clôture de Londres en $t-1$, que le FTSE n'intègre qu'en $t$. C'est un canal de prévisibilité légitime (asynchronisme des clôtures), pas une fuite.
+
+## Les étapes
+
+La démarche reprend l'esprit de Box et Jenkins (identifier, estimer, valider, prévoir), adapté à l'apprentissage statistique, où la sélection se fait par erreur de prévision hors échantillon plutôt que par critère d'information.
+
+| Étape | Question | Outils |
+|---|---|---|
+| 1. Préparation | Les données sont-elles stationnaires, sans fuite, et contiennent-elles un signal ? | ADF, KPSS, corrélations, régression linéaire à écarts-types robustes |
+| 2. Hyperparamètres | Quelle complexité pour chaque famille ? | validation croisée temporelle, élagage, grille, recherche aléatoire |
+| 3. Estimation | Quel modèle final sur tout l'apprentissage ? | réestimation, convergence, stabilité selon la graine |
+| 4. Validation | Le modèle surapprend-il ? Son gain est-il significatif et stable ? | écart apprentissage / validation, Diebold-Mariano, portmanteau robuste, stabilité par année |
+| 5. Explicabilité | Que fait le modèle, et est-ce plausible économiquement ? | arbre lui-même, importance par permutation, effets locaux accumulés, valeurs de Shapley |
+| 6. Prévision | Fait-il mieux que la marche aléatoire sur des données jamais vues ? | RMSE, Diebold-Mariano, Clark-West, Pesaran-Timmermann |
+
+Trois règles :
+
+1. **Le test n'est jamais regardé avant l'étape 6.** Les étapes 1 à 5 utilisent uniquement l'apprentissage.
+2. **Les références sont les mêmes partout** : la **marche aléatoire** ($\hat r_t = 0$, modèle retenu par l'analyse univariée), la **moyenne historique** et la **régression linéaire** (MCO) sur les mêmes 11 variables. Battre les MCO est la condition pour que la non-linéarité des arbres serve à quelque chose.
+3. **Parcimonie.** À performance statistiquement indiscernable, le modèle le plus simple l'emporte.
+
+# Préparation des données
+
+## Échantillon
+
+```{r}
+#| label: echantillon
+tab(data.frame(
+  Échantillon = c("Apprentissage", "Test"),
+  Début = format(prix$Date[c(min(app), min(test))], "%d/%m/%Y"),
+  Fin   = format(prix$Date[c(max(app), max(test))], "%d/%m/%Y"),
+  Séances = c(length(app), length(test)),
+  `Écart-type de r (%)` = c(sd(r_all[app]), sd(r_all[test])), check.names = FALSE),
+  digits = 3, caption = "Découpage (l'apprentissage commence quand toutes les variables existent : la plus longue fenêtre fait 250 séances)")
+```
+
+## Stationnarité
+
+Les arbres découpent l'espace des variables en zones fixes : si une variable dérive, les zones apprises ne correspondent plus à rien sur le test. Nous vérifions donc la stationnarité de chaque variable sur l'apprentissage, avec l'ADF ($H_0$ : racine unitaire) et le KPSS ($H_0$ : stationnarité).
+
+```{r}
+#| label: stationnarite
+st <- t(sapply(c(list(r = r_all[app]), lapply(vars, function(v) X[app, v])), function(x) c(
+  ADF  = suppressWarnings(adf.test(x)$p.value),
+  KPSS = suppressWarnings(kpss.test(x, null = "Level")$p.value))))
+st <- data.frame(Variable = c("Rendement du FTSE (cible)", noms[vars]), st, row.names = NULL)
+st$Conclusion <- ifelse(st$ADF <= 0.01 & st$KPSS >= 0.05, "stationnaire",
+                 ifelse(st$ADF <= 0.01, "stationnaire, mais KPSS rejette", "à surveiller"))
+tab(st, digits = 3, col.names = c("Variable", "ADF (p)", "KPSS (p)", "Conclusion"),
+    caption = "Tests de stationnarité sur l'apprentissage (p-values bornées à 0,01 et 0,10 par les tables)")
+```
+
+L'ADF rejette la racine unitaire pour toutes les variables. Le KPSS rejette la stationnarité pour `r sum(st$KPSS < 0.05)` d'entre elles (`r paste(st$Variable[st$KPSS < 0.05], collapse = ", ")`) : ce sont des variations de taux sur 20 séances, qui suivent les cycles de politique monétaire (paliers de la Banque d'Angleterre, hausses de 2022). Ce n'est pas une racine unitaire, mais ces variables ont des **régimes** : un arbre qui coupe sur leur niveau risque d'apprendre une période plutôt qu'une relation. Nous les gardons, pour rester comparables au reste du projet, et nous vérifierons à l'étape d'explicabilité qu'elles ne jouent pas de rôle important.
+
+## Corrélations entre variables
+
+```{r}
+#| label: fig-correlations
+#| fig-cap: "Corrélations entre les variables explicatives (apprentissage)"
+#| fig-width: 8
+#| fig-height: 6.5
+C <- cor(X[app, ]); dimnames(C) <- list(noms[vars], noms[vars])
+par(mar = c(9, 11, 1, 1), oma = c(1.5, 0, 0, 0))
+pal <- colorRampPalette(c("#257de0", "#efefef", "#f47230"))(41)
+image(1:11, 1:11, C[, 11:1], zlim = c(-1, 1), col = pal, axes = FALSE, xlab = "", ylab = "")
+axis(1, 1:11, rownames(C), las = 2, cex.axis = 0.75, tick = FALSE)
+axis(2, 1:11, rev(rownames(C)), las = 1, cex.axis = 0.75, tick = FALSE)
+for (i in 1:11) for (j in 1:11) if (i != 12 - j) text(i, j, f(C[i, 12 - j], 2), cex = 0.6, col = "#191919")
+source_fig()
+cor_max <- max(abs(C[upper.tri(C)]))
+```
+
+Les quatre écarts aux moyennes mobiles et le RSI forment un **bloc très corrélé** (jusqu'à `r f(cor_max, 2)` entre l'écart à la moyenne mobile simple et à la moyenne pondérée de même longueur). Cela ne gêne pas la prévision par des arbres, mais cela fausse l'interprétation : quand deux variables portent la même information, l'importance se répartit arbitrairement entre elles. Nous mesurerons donc aussi l'importance de ce **groupe** de cinq indicateurs techniques pris ensemble.
+
+## Y a-t-il un signal linéaire ?
+
+Avant de chercher des non-linéarités, nous regardons ce que capte une régression linéaire. Les écarts-types sont robustes à l'hétéroscédasticité (White), indispensable vu la volatilité groupée des rendements.
+
+```{r}
+#| label: signal-lineaire
+mco_app <- lm(r_all[app] ~ X[app, ])
+ct <- coeftest(mco_app, vcov = vcovHC(mco_app, type = "HC0"))[-1, ]
+tab(data.frame(Variable = noms[vars], Coefficient = ct[, 1], `Écart-type robuste` = ct[, 2],
+               t = ct[, 3], p = fp(ct[, 4]), check.names = FALSE, row.names = NULL),
+    digits = c(0, 4, 4, 2, 0), caption = "Régression linéaire de r(t) sur les variables de t−1 (apprentissage)")
+wald_glob <- waldtest(mco_app, vcov = vcovHC(mco_app, type = "HC0"), test = "F")
+r2_app <- summary(mco_app)$r.squared
+```
+
+Trois variables sont significatives à 5 % et ont le signe attendu : la **variation du VIX** (négatif), l'**écart S&P 500 − FTSE** (positif) et le **rendement de la livre** (négatif). Le test de Wald robuste de nullité jointe des 11 coefficients donne p `r ifelse(wald_glob[2, 4] < 0.001, "< 0,001", paste("=", f(wald_glob[2, 4], 3)))`. Le signal existe donc, mais il est faible : le $R^2$ dans l'échantillon n'est que de `r pct(r2_app)`. Les coefficients des moyennes mobiles, de signes opposés et très imprécis, traduisent la colinéarité du bloc technique.
+
+# Réglage des hyperparamètres
+
+## Validation croisée respectant l'ordre du temps
+
+Un modèle d'apprentissage statistique a des **hyperparamètres** (profondeur des arbres, nombre d'arbres, taux d'apprentissage…) qui fixent sa complexité et ne sont pas estimés par l'ajustement lui-même. On les choisit en mesurant l'erreur de prévision sur des données que le modèle n'a pas vues.
+
+La validation croisée usuelle (blocs tirés au hasard) est **invalide ici** : elle entraîne sur le futur pour prévoir le passé, et la volatilité groupée rend des séances voisines dépendantes (Bergmeir et Benítez, 2012). Pour la même raison, l'erreur *out-of-bag* des forêts aléatoires, calculée sur des séances tirées au hasard, ne sert pas à régler les hyperparamètres.
+
+Nous utilisons une **validation à origine glissante** : les six dernières années de l'apprentissage sont six blocs de validation de 250 séances. Pour chaque bloc, le modèle est estimé sur **tout ce qui précède** et prévoit le bloc, comme il le ferait en conditions réelles.
+
+```{r}
+#| label: plis
+K <- 6; L <- 250
+debuts <- max(app) - (K:1) * L + 1
+plis <- lapply(debuts, function(s) list(ent = app[app < s], val = s:(s + L - 1)))
+stopifnot(all(unlist(lapply(plis, `[[`, "val")) %in% app))
+
+# Critère : erreur quadratique rapportée à celle de la prévision nulle (= 1 − R² hors échantillon)
+ratio_pli <- function(p, val) mean((r_all[val] - p)^2) / mean(r_all[val]^2)
+```
+
+```{r}
+#| label: fig-plis
+#| fig-cap: "Schéma de la validation croisée à origine glissante"
+#| fig-width: 9
+#| fig-height: 2.8
+par(mar = c(3, 7, 1, 1), oma = c(1.5, 0, 0, 0))
+plot(NA, xlim = range(prix$Date[c(min(app), max(test))]), ylim = c(0.5, K + 1.5), yaxt = "n", xlab = "", ylab = "")
+for (k in 1:K) {
+  segments(prix$Date[min(plis[[k]]$ent)], k, prix$Date[max(plis[[k]]$ent)], k, lwd = 6, col = "#9dc8f7", lend = 1)
+  segments(prix$Date[min(plis[[k]]$val)], k, prix$Date[max(plis[[k]]$val)], k, lwd = 6, col = "#f47230", lend = 1)
+}
+segments(prix$Date[min(test)], K + 1, prix$Date[max(test)], K + 1, lwd = 6, col = "#191919", lend = 1)
+axis(2, 1:(K + 1), c(paste("Pli", 1:K), "Test"), las = 1, tick = FALSE, cex.axis = 0.8)
+legend("topleft", bty = "n", horiz = TRUE, cex = 0.8, lwd = 6, col = c("#9dc8f7", "#f47230", "#191919"),
+       legend = c("Estimation", "Validation", "Test (étape 6)"))
+source_fig()
+```
+
+```{r}
+#| label: dates-plis
+tab(data.frame(Pli = 1:K,
+               `Estimation : séances` = sapply(plis, function(p) length(p$ent)),
+               `Validation : début` = format(prix$Date[sapply(plis, function(p) min(p$val))], "%d/%m/%Y"),
+               `Validation : fin`   = format(prix$Date[sapply(plis, function(p) max(p$val))], "%d/%m/%Y"),
+               `Écart-type de r (%)` = sapply(plis, function(p) sd(r_all[p$val])), check.names = FALSE),
+    digits = 2, caption = "Les six plis de validation")
+```
+
+**Critère.** Pour chaque pli, nous calculons l'erreur quadratique moyenne du modèle divisée par celle de la prévision nulle $\hat r_t = 0$, soit $1 - R^2_{\text{hors échantillon}}$ (Campbell et Thompson, 2008). Une valeur sous 1 signifie que le modèle fait mieux que la marche aléatoire. Le critère final est la **moyenne des six rapports** : chaque année pèse autant, et l'année du Covid (pli 1, la plus agitée) ne domine pas le choix.
+
+**Règle de choix.** Dans chaque famille, on retient les hyperparamètres qui minimisent ce critère. Entre familles, la comparaison doit tenir compte du nombre de réglages essayés : le minimum de 60 erreurs bruitées est plus optimiste que le minimum de 10. Nous calculons donc aussi une **erreur honnête** (@sec-honnete), puis nous retenons la famille dont l'erreur honnête est la plus faible.
+
+## Références dans la validation croisée
+
+```{r}
+#| label: references-cv
+ajuster <- list(
+  `Moyenne historique` = function(ent) { m <- mean(r_all[ent]); function(Z) rep(m, nrow(Z)) },
+  MCO = function(ent) {
+    b <- lm.fit(cbind(1, X[ent, ]), r_all[ent])$coefficients
+    function(Z) drop(cbind(1, Z) %*% b)
+  })
+cv_ref <- t(sapply(ajuster, function(a) sapply(plis, function(p) ratio_pli(a(p$ent)(X[p$val, ]), p$val))))
+```
+
+La moyenne historique donne un rapport moyen de `r f(mean(cv_ref[1, ]), 4)` : prévoir la hausse moyenne du marché n'apporte rien sur un jour. La régression linéaire donne `r f(mean(cv_ref[2, ]), 4)`, soit un gain de `r pct(1 - mean(cv_ref[2, ]))` d'erreur quadratique sur la marche aléatoire. C'est la barre que les arbres doivent franchir.
+
+## CART
+
+### Principe
+
+Un arbre de régression (Breiman, Friedman, Olshen et Stone, 1984) découpe l'espace des variables par des questions binaires (« la variation du VIX dépasse-t-elle 4 % ? ») et prévoit, dans chaque feuille, la moyenne des rendements d'apprentissage qui y tombent. Chaque coupure est choisie pour réduire le plus la somme des carrés des erreurs. Un arbre grandi jusqu'au bout apprend le bruit ; on l'**élague** en minimisant le critère coût-complexité
+
+$$R_\alpha(T) = \sum_{\text{feuilles } m}\ \sum_{x_i \in m} (r_i - \bar r_m)^2 + \alpha\,|T|,$$
+
+où $|T|$ est le nombre de feuilles. Plus $\alpha$ est grand, plus l'arbre est petit.
+
+| Hyperparamètre | Rôle | Valeurs testées |
+|---|---|---|
+| `cp` | $\alpha$ rapporté à l'erreur de l'arbre réduit à sa racine : une coupure doit réduire l'erreur d'au moins `cp` | 18 valeurs de $10^{-3}$ à $10^{-1{,}3}$ |
+| `minbucket` | nombre minimal de séances par feuille | 20, 50, 100, 200 |
+
+On grandit pour chaque pli un arbre complet (`cp` = 0), puis on l'élague à chaque valeur de `cp`. La validation croisée interne de `rpart`, aléatoire, est désactivée.
+
+```{r}
+#| label: cart-grille
+cps <- 10^seq(-3, -1.3, by = 0.1)
+minbuckets <- c(20, 50, 100, 200)
+cart_cv <- lapply(minbuckets, function(mb) sapply(plis, function(p) {
+  a <- rpart(r ~ ., data.frame(r = r_all[p$ent], X[p$ent, ]), method = "anova",
+             control = rpart.control(cp = 0, minbucket = mb, xval = 0, maxdepth = 30))
+  sapply(cps, function(cp) ratio_pli(predict(prune(a, cp = cp), data.frame(X[p$val, ])), p$val))
+}))
+cart_moy <- sapply(cart_cv, rowMeans)                          # cp x minbucket
+cart_se  <- sapply(cart_cv, function(m) apply(m, 1, sd) / sqrt(K))
+ij <- arrayInd(which.min(cart_moy), dim(cart_moy))
+mb_cart  <- minbuckets[ij[2]]
+cp_min   <- cps[ij[1]]
+# Règle d'un écart-type (Breiman et al., 1984) : l'arbre le plus petit dont l'erreur reste
+# à moins d'un écart-type du minimum
+seuil_1se <- min(cart_moy) + cart_se[ij[1], ij[2]]
+cp_cart  <- max(cps[cart_moy[, ij[2]] <= seuil_1se])
+```
+
+```{r}
+#| label: fig-cart-cv
+#| fig-cap: "CART : erreur de validation croisée selon le paramètre d'élagage"
+#| fig-width: 8
+#| fig-height: 4.2
+par(mar = c(4, 4.5, 1, 1), oma = c(1.5, 0, 0, 0))
+col_mb <- bleus[c(2, 4, 5, 7)]
+matplot(log10(cps), cart_moy, type = "l", lty = 1, lwd = 2, col = col_mb,
+        xlab = expression(log[10](cp) ~ "(plus à droite = arbre plus petit)"),
+        ylab = "Erreur / prévision nulle", ylim = range(c(cart_moy, 0.95, 1.05)))
+abline(h = 1, col = coul["Marche aléatoire"], lty = 2)
+abline(h = mean(cv_ref["MCO", ]), col = coul["MCO"], lty = 3, lwd = 2)
+abline(v = log10(c(cp_min, cp_cart)), col = "grey40", lty = c(3, 1))
+legend("topright", bty = "n", cex = 0.8, lwd = c(2, 2, 2, 2, 1, 2), lty = c(1, 1, 1, 1, 2, 3),
+       col = c(col_mb, coul["Marche aléatoire"], coul["MCO"]),
+       legend = c(paste("minbucket =", minbuckets), "Marche aléatoire", "MCO"))
+source_fig()
+```
+
+L'erreur baisse quand on élague : les grands arbres font **nettement pire que la marche aléatoire** (rapport jusqu'à `r f(max(cart_moy), 2)`), signe qu'ils apprennent le bruit. Le minimum est atteint pour `minbucket` = `r mb_cart` et `cp` = `r f(cp_min, 4)` (rapport `r f(min(cart_moy), 4)`). La règle d'un écart-type, cohérente avec le principe de parcimonie, retient un arbre plus petit : `cp` = `r f(cp_cart, 4)`, de rapport `r f(cart_moy[cps == cp_cart, ij[2]], 4)`. Au-delà, l'arbre est réduit à sa racine (la moyenne historique).
+
+## Forêt aléatoire
+
+### Principe
+
+Un arbre seul est instable : un léger changement des données change ses coupures. La forêt aléatoire (Breiman, 2001) fait la moyenne de $B$ arbres profonds, chacun estimé sur un sous-échantillon tiré au hasard et ne considérant, à chaque coupure, que `mtry` variables tirées au hasard. Si chaque arbre a une variance $\sigma^2$ et que deux arbres ont une corrélation $\rho$, la variance de la moyenne vaut
+
+$$\rho\,\sigma^2 + \frac{1-\rho}{B}\,\sigma^2 .$$
+
+Augmenter $B$ supprime le second terme ; réduire `mtry` décorrèle les arbres et réduit le premier.
+
+| Hyperparamètre | Rôle | Valeurs testées |
+|---|---|---|
+| `num.trees` ($B$) | nombre d'arbres : plus n'est jamais pire, on vérifie seulement la convergence | 300 pour le réglage, 1 000 ensuite |
+| `mtry` | variables candidates à chaque coupure | 1, 2, 4, 7, 11 (11 = *bagging*) |
+| `min.node.size` | taille minimale d'une feuille : règle la profondeur | 10, 50, 200, 500 |
+| `sample.fraction` | part de l'échantillon (sans remise) donnée à chaque arbre | 0,3 ; 0,632 |
+
+```{r}
+#| label: rf-grille
+grille_rf <- expand.grid(mtry = c(1, 2, 4, 7, 11), min.node.size = c(10, 50, 200, 500),
+                         sample.fraction = c(0.3, 0.632))
+rf_cv <- t(sapply(seq_len(nrow(grille_rf)), function(i) sapply(plis, function(p) {
+  m <- ranger(x = X[p$ent, ], y = r_all[p$ent], num.trees = 300, mtry = grille_rf$mtry[i],
+              min.node.size = grille_rf$min.node.size[i], sample.fraction = grille_rf$sample.fraction[i],
+              replace = FALSE, num.threads = detectCores(), seed = 1)
+  ratio_pli(predict(m, X[p$val, ])$predictions, p$val)
+})))
+grille_rf$ratio <- rowMeans(rf_cv)
+best_rf  <- which.min(grille_rf$ratio)
+param_rf <- grille_rf[best_rf, ]
+```
+
+```{r}
+#| label: fig-rf-cv
+#| fig-cap: "Forêt aléatoire : erreur de validation croisée (rapport à la prévision nulle) selon les hyperparamètres"
+#| fig-width: 9
+#| fig-height: 3.8
+par(mfrow = c(1, 2), mar = c(4, 4.5, 2.5, 1), oma = c(1.5, 0, 0, 0))
+zl <- range(grille_rf$ratio)
+for (sf in c(0.3, 0.632)) {
+  g <- grille_rf[grille_rf$sample.fraction == sf, ]
+  M <- unclass(xtabs(ratio ~ mtry + min.node.size, g))
+  image(seq_along(rownames(M)), seq_along(colnames(M)), M, zlim = zl,
+        col = colorRampPalette(rev(bleus))(30), axes = FALSE, xlab = "mtry", ylab = "min.node.size",
+        main = paste("sample.fraction =", f(sf, 3)), cex.main = 0.9, font.main = 1)
+  axis(1, seq_along(rownames(M)), rownames(M), tick = FALSE); axis(2, seq_along(colnames(M)), colnames(M), las = 1, tick = FALSE)
+  for (i in seq_along(rownames(M))) for (j in seq_along(colnames(M)))
+    text(i, j, f(M[i, j], 3), cex = 0.7, col = ifelse(M[i, j] < mean(zl), "white", "#191919"))
+}
+source_fig()
+```
+
+Les cases foncées sont les meilleures. Le meilleur réglage est `mtry` = `r param_rf$mtry`, `min.node.size` = `r param_rf$min.node.size` et `sample.fraction` = `r f(param_rf$sample.fraction, 3)`, de rapport `r f(param_rf$ratio, 4)`. Les forêts gagnantes sont **très régularisées** : peu de variables candidates, de grosses feuilles et de petits sous-échantillons. Toutes poussent dans le même sens : faire des arbres peu corrélés et peu profonds, donc proches d'une moyenne lissée. Avec un signal aussi faible, la variance est l'ennemi principal. Le *bagging* (`mtry` = 11) avec de petites feuilles fait partie des pires réglages.
+
+## XGBoost
+
+### Principe
+
+Le *gradient boosting* (Friedman, 2001) construit les arbres **l'un après l'autre** : chaque nouvel arbre $f_m$ corrige les erreurs de la somme des précédents, et sa contribution est réduite par un taux d'apprentissage $\eta$ :
+
+$$\hat r^{(m)} = \hat r^{(m-1)} + \eta\, f_m(x).$$
+
+XGBoost (Chen et Guestrin, 2016) estime chaque arbre en minimisant une perte pénalisée $\sum_i (r_i - \hat r_i)^2 + \sum_m \Omega(f_m)$, avec $\Omega(f) = \tfrac12 \lambda \lVert w \rVert^2$ où $w$ est le vecteur des valeurs des feuilles.
+
+| Hyperparamètre | Rôle | Valeurs testées |
+|---|---|---|
+| `nrounds` | nombre d'arbres : le principal garde-fou contre le surapprentissage | 1 à 800, choisi sur la courbe de validation croisée |
+| `learning_rate` ($\eta$) | pas de chaque arbre | 0,01 ; 0,03 |
+| `max_depth` | profondeur : 1 = effets additifs seuls, $d$ = interactions d'ordre $d$ | 1 à 5 |
+| `min_child_weight` | taille minimale d'une feuille (en séances, pour la perte quadratique) | 10, 30, 100, 300 |
+| `subsample` | part des séances tirées pour chaque arbre | 0,5 ; 0,8 |
+| `colsample_bynode` | part des variables candidates à chaque coupure | 0,3 ; 0,6 ; 1 |
+| `lambda` ($\lambda$) | pénalité $L_2$ sur les valeurs des feuilles | 0, 1, 10, 100 |
+
+L'espace compte 1 920 combinaisons. Nous en tirons **60 au hasard** (les doublons éventuels sont retirés) : pour un budget donné, la recherche aléatoire trouve d'aussi bons réglages qu'une grille, car peu d'hyperparamètres comptent vraiment (Bergstra et Bengio, 2012). Pour chacune, on suit l'erreur de chaque pli arbre après arbre ; `nrounds` est l'itération qui minimise l'erreur **moyenne sur les six plis**. C'est un arrêt précoce réalisé sur la validation croisée, pas sur un seul échantillon de validation.
+
+```{r}
+#| label: xgb-recherche
+set.seed(1)
+N_xgb <- 60
+grille_xgb <- unique(data.frame(
+  learning_rate    = sample(c(0.01, 0.03), N_xgb, TRUE),
+  max_depth        = sample(1:5, N_xgb, TRUE),
+  min_child_weight = sample(c(10, 30, 100, 300), N_xgb, TRUE),
+  subsample        = sample(c(0.5, 0.8), N_xgb, TRUE),
+  colsample_bynode = sample(c(0.3, 0.6, 1), N_xgb, TRUE),
+  lambda           = sample(c(0, 1, 10, 100), N_xgb, TRUE)))
+nr_max <- 800
+
+cl <- makeCluster(coeurs)
+clusterExport(cl, c("X", "r_all", "plis", "nr_max"))
+invisible(clusterEvalQ(cl, library(xgboost)))
+courbes_xgb <- parLapply(cl, seq_len(nrow(grille_xgb)), function(i, g) {
+  pa <- c(as.list(g[i, ]), objective = "reg:squarederror", nthread = 1, tree_method = "hist", seed = 1)
+  sapply(plis, function(p) {
+    dent <- xgb.DMatrix(X[p$ent, ], label = r_all[p$ent], nthread = 1)
+    dval <- xgb.DMatrix(X[p$val, ], label = r_all[p$val], nthread = 1)
+    b <- xgb.train(params = pa, data = dent, nrounds = nr_max, evals = list(val = dval), verbose = 0)
+    attributes(b)$evaluation_log$val_rmse^2 / mean(r_all[p$val]^2)   # rapport, arbre après arbre
+  })
+}, g = grille_xgb)
+stopCluster(cl)
+
+moy_xgb <- sapply(courbes_xgb, rowMeans)                 # itérations x réglages
+grille_xgb$nrounds <- apply(moy_xgb, 2, which.min)
+grille_xgb$ratio   <- apply(moy_xgb, 2, min)
+best_xgb  <- which.min(grille_xgb$ratio)
+param_xgb <- c(as.list(grille_xgb[best_xgb, 1:6]), objective = "reg:squarederror", nthread = 1, tree_method = "hist")
+nr_xgb    <- grille_xgb$nrounds[best_xgb]
+```
+
+```{r}
+#| label: fig-xgb-cv
+#| fig-cap: "XGBoost : courbe de validation du meilleur réglage (gauche) et erreur de chaque réglage tiré selon la profondeur (droite)"
+#| fig-width: 10
+#| fig-height: 4
+par(mfrow = c(1, 2), mar = c(4, 4.5, 1, 1), oma = c(1.5, 0, 0, 0))
+plot(moy_xgb[, best_xgb], type = "l", lwd = 2, col = coul["XGBoost"], xlab = "Nombre d'arbres",
+     ylab = "Erreur / prévision nulle", ylim = range(c(moy_xgb[, best_xgb], 0.94, 1.02)))
+abline(h = 1, col = coul["Marche aléatoire"], lty = 2)
+abline(h = mean(cv_ref["MCO", ]), col = coul["MCO"], lty = 3, lwd = 2)
+abline(v = nr_xgb, col = "grey40")
+legend("topright", bty = "n", cex = 0.8, lwd = c(2, 1, 2), lty = c(1, 2, 3),
+       col = coul[c("XGBoost", "Marche aléatoire", "MCO")], legend = c("XGBoost (meilleur réglage)", "Marche aléatoire", "MCO"))
+set.seed(3)
+plot(jitter(grille_xgb$max_depth, 0.6), grille_xgb$ratio, pch = 19, cex = 1.1,
+     col = ifelse(grille_xgb$learning_rate == 0.01, "#257de0", "#f47230"),
+     xlab = "max_depth", ylab = "Erreur minimale / prévision nulle")
+abline(h = c(1, mean(cv_ref["MCO", ])), col = coul[c("Marche aléatoire", "MCO")], lty = c(2, 3), lwd = c(1, 2))
+legend("topleft", bty = "n", cex = 0.8, pch = 19, col = c("#257de0", "#f47230"),
+       legend = c("learning_rate = 0,01", "learning_rate = 0,03"))
+source_fig()
+```
+
+```{r}
+#| label: xgb-top
+top <- head(grille_xgb[order(grille_xgb$ratio), ], 8)
+tab(top, row.names = FALSE, digits = c(2, 0, 0, 1, 1, 0, 0, 4),
+    caption = "Les huit meilleurs réglages de XGBoost (rapport à la prévision nulle, moyenne des six plis)")
+prof <- tapply(grille_xgb$ratio, grille_xgb$max_depth, min)
+```
+
+Le meilleur réglage (`max_depth` = `r param_xgb$max_depth`, $\eta$ = `r f(param_xgb$learning_rate, 2)`, `r nr_xgb` arbres) atteint un rapport de `r f(grille_xgb$ratio[best_xgb], 4)`. La courbe de gauche a la forme classique : l'erreur baisse pendant les premiers arbres, puis remonte quand le modèle commence à apprendre le bruit ; au-delà d'environ `r min(which(moy_xgb[, best_xgb] > 1))` arbres, XGBoost fait pire que la marche aléatoire.
+
+La profondeur est l'hyperparamètre le plus parlant. Les arbres de profondeur 1, qui ne représentent que des effets **additifs**, plafonnent à `r f(prof["1"], 4)`, au niveau de la régression linéaire (`r f(mean(cv_ref["MCO", ]), 4)`). Les profondeurs 2 et 3, qui autorisent des **interactions**, descendent jusqu'à `r f(min(prof[c("2", "3")]), 4)`. Ce gain est petit, et les réglages sont **resserrés** : la médiane des `r nrow(grille_xgb)` rapports vaut `r f(median(grille_xgb$ratio), 4)` et l'écart entre le meilleur et le dixième n'est que de `r f(sort(grille_xgb$ratio)[10] - min(grille_xgb$ratio), 4)`. Une partie de l'avantage du meilleur réglage est donc du **hasard de sélection**, ce que corrige la section suivante.
+
+## Erreur honnête et choix de la famille {#sec-honnete}
+
+L'erreur de validation croisée du réglage retenu est biaisée vers le bas : on a choisi le minimum de plusieurs dizaines d'erreurs bruitées. Ce biais est plus fort pour XGBoost (`r nrow(grille_xgb)` réglages × 800 nombres d'arbres) que pour CART (72 réglages) ou la forêt (40). Pour comparer les familles équitablement, nous rejouons la sélection **comme elle se serait passée en temps réel** : pour prévoir le pli $k$, on choisit les hyperparamètres sur les seuls plis $1$ à $k-1$, puis on mesure l'erreur sur le pli $k$. Ce que mesure cette erreur, pour les plis 2 à 6, c'est la performance de **toute la procédure** (modèle et réglage), sans aucun regard sur les données évaluées.
+
+```{r}
+#| label: honnete
+selection_sequentielle <- function(M) sapply(2:K, function(k) M[which.min(rowMeans(M[, 1:(k - 1), drop = FALSE])), k])
+M_cart <- do.call(rbind, cart_cv)
+M_xgb  <- do.call(rbind, courbes_xgb)
+honnete <- rbind(
+  `Moyenne historique` = cv_ref["Moyenne historique", 2:K],
+  MCO               = cv_ref["MCO", 2:K],
+  CART              = selection_sequentielle(M_cart),
+  `Forêt aléatoire` = selection_sequentielle(rf_cv),
+  XGBoost           = selection_sequentielle(M_xgb))
+naif <- c(mean(cv_ref[1, ]), mean(cv_ref[2, ]), min(cart_moy), min(grille_rf$ratio), min(grille_xgb$ratio))
+choix_h <- data.frame(Modèle = rownames(honnete), `Réglages essayés` = c(0, 0, nrow(M_cart), nrow(rf_cv), nrow(M_xgb)),
+                      `Erreur du meilleur réglage (plis 1-6)` = naif, honnete,
+                      `Erreur honnête (plis 2-6)` = rowMeans(honnete), check.names = FALSE, row.names = NULL)
+names(choix_h)[4:8] <- paste("Pli", 2:K)
+tab(choix_h, digits = c(0, 0, 4, rep(3, 5), 4), caption = "Rapport à la prévision nulle : erreur du meilleur réglage et erreur honnête (sélection séquentielle)")
+famille <- c("CART", "Forêt aléatoire", "XGBoost")[which.min(rowMeans(honnete)[c("CART", "Forêt aléatoire", "XGBoost")])]
+```
+
+Lecture :
+
+- pour la moyenne historique et la régression linéaire, il n'y a rien à choisir : l'écart entre les deux colonnes vient seulement de l'absence du pli 1 ;
+- pour les arbres, l'écart mesure l'**optimisme dû à la sélection**. Il est le plus fort pour XGBoost : son erreur passe de `r f(min(grille_xgb$ratio), 4)` à `r f(rowMeans(honnete)["XGBoost"], 4)`. L'avantage apparent de XGBoost sur la régression linéaire était un effet de la recherche d'hyperparamètres ;
+- parmi les arbres, la famille de plus faible erreur honnête est **`r famille`** (`r f(rowMeans(honnete)[famille], 4)`). **Aucune famille d'arbres ne fait mieux que la régression linéaire** (`r f(rowMeans(honnete)["MCO"], 4)`).
+
+# Estimation
+
+## Les modèles définitifs
+
+Chaque modèle est réestimé sur **tout l'apprentissage** avec ses hyperparamètres. La forêt passe à 1 000 arbres. Pour XGBoost, dont l'estimation dépend du tirage des sous-échantillons, nous faisons la **moyenne de cinq modèles** estimés avec des graines différentes ; cela réduit la variance sans changer le biais.
+
+```{r}
+#| label: estimation
+ajuster$CART <- function(ent) {
+  a <- rpart(r ~ ., data.frame(r = r_all[ent], X[ent, ]), method = "anova",
+             control = rpart.control(cp = cp_cart, minbucket = mb_cart, xval = 0, maxdepth = 30))
+  function(Z) unname(predict(a, data.frame(Z)))
+}
+ajuster$`Forêt aléatoire` <- function(ent, B = 1000) {
+  m <- ranger(x = X[ent, ], y = r_all[ent], num.trees = B, mtry = param_rf$mtry,
+              min.node.size = param_rf$min.node.size, sample.fraction = param_rf$sample.fraction,
+              replace = FALSE, num.threads = detectCores(), seed = 1)
+  function(Z) predict(m, Z)$predictions
+}
+ajuster$XGBoost <- function(ent, graines = 1:5) {
+  d  <- xgb.DMatrix(X[ent, ], label = r_all[ent])
+  bs <- lapply(graines, function(s) xgb.train(params = c(param_xgb, seed = s), data = d, nrounds = nr_xgb))
+  function(Z) rowMeans(sapply(bs, predict, newdata = Z))
+}
+modeles <- c("Moyenne historique", "MCO", "CART", "Forêt aléatoire", "XGBoost")
+final <- lapply(setNames(modeles, modeles), function(m) ajuster[[m]](app))
+
+arbre <- environment(final$CART)$a
+foret <- environment(final$`Forêt aléatoire`)$m
+boost <- environment(final$XGBoost)$bs
+```
+
+L'arbre CART final compte `r sum(arbre$frame$var == "<leaf>")` feuilles. La forêt contient `r foret$num.trees` arbres et XGBoost `r length(boost)` × `r nr_xgb` arbres.
+
+## Convergence et stabilité
+
+Deux vérifications : la forêt a-t-elle assez d'arbres, et les prévisions dépendent-elles de la graine aléatoire ?
+
+```{r}
+#| label: fig-convergence
+#| fig-cap: "Forêt aléatoire : erreur out-of-bag selon le nombre d'arbres (contrôle de convergence uniquement)"
+#| fig-width: 8
+#| fig-height: 3.5
+B_grille <- c(25, 50, 100, 200, 400, 700, 1000, 1500)
+oob <- sapply(B_grille, function(B) ranger(x = X[app, ], y = r_all[app], num.trees = B, mtry = param_rf$mtry,
+               min.node.size = param_rf$min.node.size, sample.fraction = param_rf$sample.fraction,
+               replace = FALSE, num.threads = detectCores(), seed = 1)$prediction.error)
+par(mar = c(4, 4.5, 1, 1), oma = c(1.5, 0, 0, 0))
+plot(B_grille, oob / mean(r_all[app]^2), type = "b", pch = 19, lwd = 2, col = coul["Forêt aléatoire"], log = "x",
+     xlab = "Nombre d'arbres (échelle log)", ylab = "Erreur OOB / prévision nulle")
+abline(v = 1000, col = "grey40", lty = 2)
+source_fig()
+
+# Stabilité selon la graine : on réestime avec d'autres graines et on compare les prévisions du dernier pli
+p6 <- plis[[K]]
+graines_rf  <- sapply(1:5, function(s) predict(ranger(x = X[p6$ent, ], y = r_all[p6$ent], num.trees = 1000,
+                  mtry = param_rf$mtry, min.node.size = param_rf$min.node.size, sample.fraction = param_rf$sample.fraction,
+                  replace = FALSE, num.threads = detectCores(), seed = 100 + s), X[p6$val, ])$predictions)
+graines_xgb <- sapply(1:5, function(s) ajuster$XGBoost(p6$ent, graines = 5 * s + 1:5)(X[p6$val, ]))
+graines_xgb1 <- sapply(1:5, function(s) ajuster$XGBoost(p6$ent, graines = 100 + s)(X[p6$val, ]))
+cor_moy <- function(M) mean(cor(M)[upper.tri(cor(M))])
+```
+
+L'erreur *out-of-bag* est stable à partir de quelques centaines d'arbres : 1 000 arbres suffisent. Sur le dernier pli, les prévisions de cinq forêts estimées avec des graines différentes ont une corrélation moyenne de `r f(cor_moy(graines_rf), 3)`. Pour XGBoost, un modèle seul a une corrélation de `r f(cor_moy(graines_xgb1), 3)` d'une graine à l'autre, et la moyenne de cinq modèles de `r f(cor_moy(graines_xgb), 3)` : moyenner cinq graines rend la prévision presque indépendante du hasard.
+
+# Validation
+
+## Prévisions hors échantillon de la validation croisée
+
+Chaque modèle, avec ses hyperparamètres définitifs, est réestimé sur chaque pli. On obtient, pour les `r K * L` séances des plis, des prévisions réellement hors échantillon.
+
+```{r}
+#| label: prevision-cv
+val_all <- unlist(lapply(plis, `[[`, "val"))
+modeles_plis <- lapply(setNames(modeles, modeles), function(m) lapply(plis, function(p) ajuster[[m]](p$ent)))
+prev_cv <- sapply(modeles, function(m) unlist(lapply(1:K, function(k) modeles_plis[[m]][[k]](X[plis[[k]]$val, ]))))
+y_cv <- r_all[val_all]
+cv_final <- t(sapply(modeles, function(m) sapply(1:K, function(k) {
+  i <- (k - 1) * L + 1:L; mean((y_cv[i] - prev_cv[i, m])^2) / mean(y_cv[i]^2) })))
+```
+
+## Surapprentissage
+
+Un modèle qui surapprend ajuste bien l'apprentissage et mal les données nouvelles. Nous comparons le rapport à la prévision nulle **dans l'échantillon** (modèle définitif, apprentissage entier) et **hors échantillon** (validation croisée).
+
+```{r}
+#| label: surapprentissage
+dans <- sapply(modeles, function(m) mean((r_all[app] - final[[m]](X[app, ]))^2) / mean(r_all[app]^2))
+hors <- rowMeans(cv_final)
+tab(data.frame(Modèle = modeles, `Dans l'échantillon` = dans, `Hors échantillon (CV)` = hors,
+               `Écart` = hors - dans, check.names = FALSE, row.names = NULL), digits = c(0, 4, 4, 4),
+    caption = "Rapport de l'erreur quadratique à celle de la prévision nulle")
+```
+
+La forêt et XGBoost ajustent l'apprentissage nettement mieux qu'ils ne prévoient : c'est normal pour des modèles flexibles, et c'est précisément pourquoi on règle leur complexité sur la validation croisée et non sur l'ajustement. L'écart de la régression linéaire, à 11 paramètres pour près de 3 800 séances, est minime. Ce qui compte est la colonne hors échantillon.
+
+## Le gain est-il significatif ?
+
+Sur les `r K * L` prévisions hors échantillon, nous testons l'égalité des erreurs quadratiques (Diebold-Mariano avec la correction de Harvey, Leybourne et Newbold) contre la marche aléatoire et contre la régression linéaire, et la contribution prédictive des variables par le test de Clark et West (2007), adapté aux modèles emboîtés (la marche aléatoire est le cas particulier « aucune variable ne compte »).
+
+```{r}
+#| label: significativite-cv
+sig_cv <- data.frame(
+  Modèle = modeles,
+  `Rapport moyen par pli` = hors,
+  `Rapport global` = colSums((y_cv - prev_cv)^2) / sum(y_cv^2),
+  `DM contre marche aléatoire (p)` = sapply(modeles, function(m) dm_p(y_cv - prev_cv[, m], y_cv)),
+  `Clark-West (p)` = sapply(modeles, function(m) cw_p(y_cv, prev_cv[, m])),
+  `DM contre MCO (p)` = sapply(modeles, function(m) if (m == "MCO") NA else dm_p(y_cv - prev_cv[, m], y_cv - prev_cv[, "MCO"])),
+  `Plis gagnés sur 6` = rowSums(cv_final < 1), check.names = FALSE, row.names = NULL)
+aff_sig <- sig_cv; aff_sig[4:6] <- lapply(aff_sig[4:6], fp)
+tab(aff_sig, digits = c(0, 4, 4, 0, 0, 0, 0), caption = "Validation croisée : tests sur les 1 500 prévisions hors échantillon")
+arbres <- c("CART", "Forêt aléatoire", "XGBoost")
+sg <- function(m, col) sig_cv[sig_cv$Modèle == m, col]
+```
+
+Le tableau donne deux lectures du même résultat.
+
+- **En moyenne des rapports par pli** (chaque année pèse autant), la régression linéaire est le meilleur modèle.
+- **En erreur globale**, celle que testent le Diebold-Mariano et le Clark-West, l'année du Covid (pli 1, écart-type de 1,86 %) pèse le plus. La régression y fait moins bien que la marche aléatoire (rapport de `r f(cv_final["MCO", 1], 3)`), alors que les arbres, dont les prévisions sont bornées par les moyennes de leurs feuilles, résistent mieux aux valeurs extrêmes des variables. D'où un Diebold-Mariano significatif pour CART (p `r ifelse(sg("CART", 4) < 0.001, "< 0,001", paste("=", f(sg("CART", 4), 3)))`) et la forêt (p `r ifelse(sg("Forêt aléatoire", 4) < 0.001, "< 0,001", paste("=", f(sg("Forêt aléatoire", 4), 3)))`), mais pas pour la régression (p = `r f(sg("MCO", 4), 3)`).
+
+Le test de Clark-West rejette pour tous les modèles qui utilisent les variables (p ≤ `r f(max(sig_cv[sig_cv$Modèle != "Moyenne historique", 5]), 3)`) : une fois corrigé le bruit d'estimation, l'information prédictive est réelle. En revanche, **aucun arbre ne prévoit significativement mieux que la régression linéaire** (p ≥ `r f(min(sig_cv[sig_cv$Modèle %in% arbres, 6]), 3)`).
+
+## Stabilité dans le temps
+
+```{r}
+#| label: fig-stabilite
+#| fig-cap: "Rapport à la prévision nulle, pli par pli (sous 1 : mieux que la marche aléatoire)"
+#| fig-width: 9
+#| fig-height: 4
+par(mar = c(4, 4.5, 1, 1), oma = c(1.5, 0, 0, 0))
+ann <- format(prix$Date[sapply(plis, function(p) min(p$val))], "%m/%Y")
+matplot(1:K, t(cv_final[-1, ]), type = "b", pch = 19, lty = 1, lwd = 2, col = coul[modeles[-1]],
+        xaxt = "n", xlab = "Début du pli de validation", ylab = "Erreur / prévision nulle")
+axis(1, 1:K, ann)
+abline(h = 1, col = coul["Marche aléatoire"], lty = 2)
+legend("bottomleft", bty = "n", cex = 0.8, lwd = 2, pch = 19, col = coul[modeles[-1]], legend = modeles[-1], ncol = 2)
+source_fig()
+```
+
+La forêt est le seul modèle qui fait mieux que la marche aléatoire sur les six années, et c'est aussi le plus **régulier** : ses rapports vont de `r f(min(cv_final["Forêt aléatoire", ]), 3)` à `r f(max(cv_final["Forêt aléatoire", ]), 3)`, contre `r f(min(cv_final["MCO", ]), 3)` à `r f(max(cv_final["MCO", ]), 3)` pour la régression. La régression gagne beaucoup certaines années et perd d'autres ; la forêt gagne peu mais presque toujours. Tous les modèles ont du mal sur le pli 5 (décembre 2023 à novembre 2024), l'année la plus calme (écart-type de 0,59 %).
+
+## Résidus
+
+Si le modèle a capté toute l'information exploitable, ses erreurs de prévision ne doivent plus être corrélées. Comme pour l'analyse univariée, le test de Ljung-Box usuel est trompeur en présence d'hétéroscédasticité conditionnelle ; nous donnons aussi sa version robuste.
+
+```{r}
+#| label: residus
+res_tab <- data.frame(Modèle = c("Marche aléatoire", modeles), t(sapply(c(list(y_cv), lapply(modeles, function(m) y_cv - prev_cv[, m])),
+  function(e) c(LB10 = Box.test(e, 10, "Ljung-Box")$p.value, LBr10 = lb_robuste(e, 10),
+                LB20 = Box.test(e, 20, "Ljung-Box")$p.value, LBr20 = lb_robuste(e, 20)))))
+res_tab[-1] <- lapply(res_tab[-1], fp)
+tab(res_tab, col.names = c("Modèle", "Ljung-Box, 10 retards", "Robuste, 10", "Ljung-Box, 20 retards", "Robuste, 20"),
+    caption = "Autocorrélation des erreurs de prévision hors échantillon (p-values)")
+lr <- function(m, col) res_tab[res_tab$Modèle == m, col]
+```
+
+Le Ljung-Box usuel rejette pour toutes les séries, marche aléatoire comprise : c'est l'effet de l'hétéroscédasticité, déjà vu dans l'analyse univariée. La version robuste est plus nuancée.
+
+- Les rendements eux-mêmes (ligne « Marche aléatoire ») sont à la limite de la significativité au retard 20 (p = `r lr("Marche aléatoire", "LBr20")`).
+- Les erreurs de la régression, de CART et de XGBoost sont **un peu plus autocorrélées que les rendements** : le test robuste rejette à 5 % au retard 20 (p = `r lr("MCO", "LBr20")`, `r lr("CART", "LBr20")` et `r lr("XGBoost", "LBr20")`). Une prévision qui reste du même côté plusieurs jours de suite produit des erreurs persistantes : c'est le signe d'une légère erreur de spécification, sans gravité pour la prévision à un jour.
+- Les erreurs de la forêt ne sont pas plus autocorrélées que les rendements (p = `r lr("Forêt aléatoire", "LBr10")` et `r lr("Forêt aléatoire", "LBr20")`).
+
+## Choix du modèle {#sec-choix}
+
+```{r}
+#| label: choix
+p_dm_rw  <- sig_cv[sig_cv$Modèle == famille, "DM contre marche aléatoire (p)"]
+p_dm_mco <- sig_cv[sig_cv$Modèle == famille, "DM contre MCO (p)"]
+p_cw     <- sig_cv[sig_cv$Modèle == famille, "Clark-West (p)"]
+```
+
+Selon la règle fixée avant les calculs, le modèle d'arbres retenu est **`r famille`** (plus faible erreur honnête). Sa validation :
+
+- **contre la marche aléatoire**, le Diebold-Mariano donne p `r ifelse(p_dm_rw < 0.001, "< 0,001", paste("=", f(p_dm_rw, 3)))` et le Clark-West p `r ifelse(p_cw < 0.001, "< 0,001", paste("=", f(p_cw, 3)))` : le gain est significatif ;
+- il fait mieux que la prévision nulle sur `r sig_cv[sig_cv$Modèle == famille, "Plis gagnés sur 6"]` plis sur 6 ;
+- ses erreurs ne sont pas plus autocorrélées que les rendements ;
+- **contre la régression linéaire**, la différence n'est pas significative (p = `r f(p_dm_mco, 3)`).
+
+Le modèle retenu est donc validé contre la marche aléatoire, mais il n'est pas meilleur qu'une régression linéaire. Son intérêt est de **vérifier, sans hypothèse de forme, ce que fait la régression** : c'est l'objet de la section suivante.
+
+# Explicabilité
+
+Un modèle de prévision n'est crédible que si l'on comprend ce qu'il fait. Nous utilisons quatre outils complémentaires, du plus simple au plus fin.
+
+| Outil | Question | Portée |
+|---|---|---|
+| L'arbre CART lui-même | Quelle règle ? | globale, exacte |
+| Importance par permutation | Quelles variables servent à **prévoir** ? | globale, hors échantillon, tous modèles |
+| Effets locaux accumulés (ALE) | **Comment** la prévision varie-t-elle avec une variable ? | globale, robuste aux corrélations |
+| Valeurs de Shapley (SHAP) | Pourquoi **cette** prévision ? Y a-t-il des interactions ? | locale et globale, exacte pour les arbres |
+
+## La règle apprise par CART
+
+```{r}
+#| label: fig-arbre
+#| fig-cap: "L'arbre CART élagué, estimé sur tout l'apprentissage"
+#| fig-width: 7
+#| fig-height: 4
+par(mar = c(1, 1, 1, 1), oma = c(1.5, 0, 0, 0), xpd = NA)
+if (nrow(arbre$frame) > 1) {
+  plot(arbre, uniform = TRUE, branch = 0.6, margin = 0.12, col = "grey40")
+  text(arbre, use.n = TRUE, all = TRUE, cex = 0.8, digits = 3, pretty = 0)
+} else plot.new()
+source_fig()
+```
+
+```{r}
+#| label: feuilles
+feuilles <- arbre$frame[arbre$frame$var == "<leaf>", ]
+regles <- path.rpart(arbre, as.numeric(rownames(feuilles)), print.it = FALSE)
+lieu <- arbre$where
+tab(data.frame(Règle = sapply(regles, function(z) paste(z[-1], collapse = " et ")),
+               Séances = feuilles$n, `Rendement moyen (%)` = feuilles$yval,
+               `Écart-type (%)` = tapply(r_all[app], lieu, sd)[as.character(match(rownames(feuilles), rownames(arbre$frame)))],
+               `Part de hausses (%)` = 100 * tapply(r_all[app] > 0, lieu, mean)[as.character(match(rownames(feuilles), rownames(arbre$frame)))],
+               check.names = FALSE, row.names = NULL), digits = c(0, 0, 3, 3, 1),
+    caption = "Les feuilles de l'arbre")
+coupure <- arbre$splits[1, "index"]
+```
+
+L'arbre élagué par la règle d'un écart-type n'a qu'**une coupure**, sur la **variation du VIX**, au seuil de `r f(100 * (exp(coupure) - 1), 1)` % (variation logarithmique de `r f(coupure, 4)`). Il se lit comme une règle : quand la peur a monté de plus de `r f(100 * (exp(coupure) - 1), 1)` % à Wall Street la veille (une séance sur cinq environ), le FTSE baisse en moyenne de `r f(-feuilles$yval[which.min(feuilles$yval)], 2)` % le lendemain ; sinon, il monte de `r f(max(feuilles$yval), 2)` %. C'est le modèle le plus simple du document qui bat significativement la marche aléatoire en validation croisée.
+
+## Importance par permutation, hors échantillon
+
+L'importance d'une variable est la **dégradation de l'erreur de prévision quand on mélange ses valeurs** au hasard, ce qui casse son lien avec la cible tout en gardant sa distribution (Breiman, 2001 ; Fisher, Rudin et Dominici, 2019). Nous la calculons sur les plis de validation, avec les modèles estimés sur chaque pli : elle mesure ce qui sert à **prévoir**, pas à ajuster. L'importance « par impureté » que donnent les forêts, calculée dans l'échantillon, est biaisée en faveur des variables continues et bruitées (Strobl et al., 2007) ; nous ne l'utilisons pas.
+
+Pour le bloc des indicateurs techniques, très corrélés, nous permutons aussi les cinq variables **ensemble** (même permutation des lignes) : l'importance du groupe n'est pas diluée entre ses membres.
+
+```{r}
+#| label: importance
+set.seed(7)
+groupes <- c(as.list(setNames(vars, vars)), list(`Bloc technique (5 var.)` = techniques))
+R_perm <- 10
+importance <- sapply(c("MCO", "CART", "Forêt aléatoire", "XGBoost"), function(m) {
+  base <- sapply(1:K, function(k) ratio_pli(modeles_plis[[m]][[k]](X[plis[[k]]$val, ]), plis[[k]]$val))
+  sapply(groupes, function(g) mean(sapply(1:K, function(k) {
+    v <- plis[[k]]$val; Xv <- X[v, ]
+    mean(replicate(R_perm, { Xp <- Xv; Xp[, g] <- Xv[sample(nrow(Xv)), g]
+                             ratio_pli(modeles_plis[[m]][[k]](Xp), v) })) - base[k]
+  })))
+})
+rownames(importance) <- c(noms[vars], "Bloc technique (5 var.)")
+```
+
+```{r}
+#| label: fig-importance
+#| fig-cap: "Importance par permutation hors échantillon : hausse de l'erreur, en points de pourcentage de l'erreur de la prévision nulle"
+#| fig-width: 9
+#| fig-height: 5.5
+ord <- order(rowMeans(importance))
+par(mar = c(4, 13, 1, 1), oma = c(1.5, 0, 0, 0))
+mods <- colnames(importance)
+plot(NA, xlim = range(c(0, 100 * importance)), ylim = c(0.5, nrow(importance) + 0.5), yaxt = "n",
+     xlab = "Hausse de l'erreur quand la variable est permutée (points de %)", ylab = "")
+abline(h = seq_len(nrow(importance)), col = "grey92"); abline(v = 0, col = "grey60")
+for (j in seq_along(mods)) points(100 * importance[ord, j], seq_len(nrow(importance)) + (j - 2.5) * 0.15,
+                                  pch = 19, cex = 1.2, col = coul[mods[j]])
+axis(2, seq_len(nrow(importance)), rownames(importance)[ord], las = 1, tick = FALSE, cex.axis = 0.8)
+legend("bottomright", bty = "n", pch = 19, col = coul[mods], legend = mods, cex = 0.85)
+source_fig()
+top_vars <- vars[order(-rowMeans(importance[seq_along(vars), -1]))][1:4]
+```
+
+Une valeur proche de zéro (ou négative) signifie que la variable n'aide pas à prévoir : la permuter ne dégrade rien.
+
+- La **variation du VIX** est la variable la plus importante pour les quatre modèles, et la seule qu'utilise CART.
+- L'**écart S&P 500 − FTSE** vient ensuite pour la régression, la forêt et XGBoost.
+- Le **rendement de la livre** ne compte que pour la régression (`r f(100 * importance["Livre/dollar (rendement)", "MCO"], 1)` point) ; les arbres ne l'utilisent pas.
+- Les **taux** et le **risque géopolitique** n'apportent rien, quel que soit le modèle.
+
+Les indicateurs techniques illustrent le **piège de la colinéarité**. Permutées une à une, les moyennes mobiles à 5 jours paraissent très importantes pour la régression (`r f(100 * importance["Écart à la MMP 5 j", "MCO"], 1)` points pour la moyenne pondérée, `r f(100 * importance["Écart à la MM 5 j", "MCO"], 1)` pour la simple). Permuté d'un bloc, le groupe technique ne vaut plus que `r f(100 * importance["Bloc technique (5 var.)", "MCO"], 1)` point. La régression donne à ces variables presque identiques des coefficients énormes et de signes opposés qui se compensent : en permuter une seule casse la compensation et produit des prévisions absurdes, alors que l'information du bloc ne sert presque à rien. Seul XGBoost tire un peu d'information du bloc technique (`r f(100 * importance["Bloc technique (5 var.)", "XGBoost"], 1)` points).
+
+En résumé, les arbres ne découvrent **aucune variable importante que la régression linéaire ignorait**.
+
+## Forme des effets : effets locaux accumulés
+
+Le graphique de dépendance partielle classique fait varier une variable en gardant les autres fixes, ce qui crée des combinaisons impossibles quand les variables sont corrélées (un VIX en forte hausse avec un S&P 500 en forte hausse). Les **effets locaux accumulés** (ALE, Apley et Zhu, 2020) évitent ce problème : ils cumulent les variations de la prévision au sein de petits intervalles de la variable, là où les données existent réellement. La courbe est centrée : elle se lit comme l'écart de la prévision à la prévision moyenne.
+
+```{r}
+#| label: ale
+ale <- function(predire, Xd, j, nb = 20) {
+  z <- unique(quantile(Xd[, j], seq(0, 1, length.out = nb + 1), type = 1))
+  k <- pmax(1, findInterval(Xd[, j], z, rightmost.closed = TRUE, left.open = TRUE))
+  Xh <- Xb <- Xd; Xh[, j] <- z[k + 1]; Xb[, j] <- z[k]
+  d <- predire(Xh) - predire(Xb)
+  eff <- c(0, cumsum(tapply(d, factor(k, levels = seq_len(length(z) - 1)), mean)))
+  eff[is.na(eff)] <- 0
+  nk <- tabulate(k, length(z) - 1)
+  list(x = z, y = eff - sum((eff[-1] + eff[-length(eff)]) / 2 * nk) / sum(nk))
+}
+Xapp <- X[app, ]
+ales <- lapply(setNames(top_vars, top_vars), function(j)
+  lapply(setNames(c("MCO", "CART", "Forêt aléatoire", "XGBoost"), c("MCO", "CART", "Forêt aléatoire", "XGBoost")),
+         function(m) ale(final[[m]], Xapp, j)))
+```
+
+```{r}
+#| label: fig-ale
+#| fig-cap: "Effets locaux accumulés des quatre variables les plus importantes (modèles estimés sur tout l'apprentissage)"
+#| fig-width: 10
+#| fig-height: 7
+par(mfrow = c(2, 2), mar = c(4, 4.5, 1, 1), oma = c(1.5, 0, 0, 0))
+for (j in top_vars) {
+  lim <- quantile(Xapp[, j], c(0.01, 0.99))
+  yl <- range(unlist(lapply(ales[[j]], function(a) a$y[a$x >= lim[1] & a$x <= lim[2]])))
+  plot(NA, xlim = lim, ylim = yl, xlab = noms[j], ylab = "Effet sur la prévision (points de %)")
+  abline(h = 0, col = "grey80")
+  for (m in names(ales[[j]])) lines(ales[[j]][[m]]$x, ales[[j]][[m]]$y, lwd = 2, col = coul[m])
+  rug(quantile(Xapp[, j], seq(0.1, 0.9, 0.1)), col = "grey50")
+  if (j == top_vars[1]) legend("topright", bty = "n", lwd = 2, col = coul[names(ales[[j]])], legend = names(ales[[j]]), cex = 0.8)
+}
+source_fig()
+```
+
+Les traits sous l'axe marquent les déciles de la variable : l'essentiel des données est entre eux. Les arbres, libres de toute forme, apportent deux nuances à la droite de la régression.
+
+- **Variation du VIX : un effet asymétrique, à seuil.** Une baisse du VIX ne change presque rien à la prévision ; une hausse au-delà d'environ `r f(100 * (exp(coupure) - 1), 0)` % la fait nettement baisser. La forêt et XGBoost retrouvent le seuil de CART. La régression, elle, impose un effet symétrique : elle attribue à une baisse du VIX un effet positif que les données ne montrent pas.
+- **Écart S&P 500 − FTSE : un effet saturé.** L'effet croît autour de zéro puis plafonne au-delà d'environ un écart-type ; la régression prolonge sa droite et donne aux journées extrêmes des prévisions extrêmes.
+- **Variables techniques** : effets quasi nuls pour les arbres. La forte pente de la régression est la compensation entre variables colinéaires décrite plus haut, pas un effet réel.
+
+Ces deux non-linéarités vont dans le même sens : les arbres sont **plus prudents que la régression dans les queues**. C'est ce qui les protège pendant l'année du Covid (section 5.3).
+
+## Valeurs de Shapley (XGBoost)
+
+La valeur de Shapley $\phi_j(x)$ répartit la prévision d'une séance entre les variables, selon la théorie des jeux coopératifs (Lundberg et Lee, 2017) :
+
+$$\hat r_t = \phi_0 + \sum_{j=1}^{11} \phi_j(x_{t-1}),$$
+
+où $\phi_0$ est la prévision moyenne. Pour les arbres, l'algorithme TreeSHAP calcule ces valeurs **exactement** et rapidement (Lundberg et al., 2020). La valeur de Shapley d'une moyenne de modèles étant la moyenne de leurs valeurs, nous moyennons sur les cinq graines. Nous calculons les valeurs de Shapley pour XGBoost, le plus complexe de nos modèles et celui dont l'explication est la moins évidente.
+
+```{r}
+#| label: shap
+shap <- Reduce(`+`, lapply(boost, function(b) predict(b, Xapp, predcontrib = TRUE))) / length(boost)
+stopifnot(max(abs(rowSums(shap) - final$XGBoost(Xapp))) < 1e-4)
+phi <- shap[, vars]
+inter <- Reduce(`+`, lapply(boost, function(b) predict(b, Xapp, predinteraction = TRUE))) / length(boost)
+inter <- inter[, seq_along(vars), seq_along(vars)]
+part_inter <- sum(abs(inter)) - sum(abs(apply(inter, 1, diag)))
+part_inter <- part_inter / sum(abs(inter))
+I_moy <- apply(abs(inter), c(2, 3), mean); diag(I_moy) <- 0
+paire <- arrayInd(which.max(I_moy), dim(I_moy))
+part_paire <- 2 * max(I_moy) * nrow(Xapp) / (sum(abs(inter)) - sum(abs(apply(inter, 1, diag))))
+# Séances où une variable lente reçoit une contribution très négative
+mois <- function(d) { u <- unique(format(sort(d), "%m/%Y")); if (length(u) <= 4) paste(u, collapse = ", ") else paste(u[1], "à", u[length(u)]) }
+extr_us  <- prix$Date[app][phi[, "var20_us"] < -0.3]
+extr_mmp <- prix$Date[app][phi[, "ecart_mmp20"] < -0.3]
+```
+
+```{r}
+#| label: fig-shap
+#| fig-cap: "Valeurs de Shapley de XGBoost sur l'apprentissage : chaque point est une séance ; couleur = valeur de la variable (bleu bas, orange haut)"
+#| fig-width: 10
+#| fig-height: 5.5
+ordre <- order(colMeans(abs(phi)))
+par(mar = c(4, 13, 1, 1), oma = c(1.5, 0, 0, 0))
+plot(NA, xlim = quantile(phi, c(0.0005, 0.9995)), ylim = c(0.5, length(vars) + 0.5), yaxt = "n",
+     xlab = "Contribution à la prévision (points de %)", ylab = "")
+abline(v = 0, col = "grey60")
+palv <- colorRampPalette(c("#257de0", "#d9d9d9", "#f47230"))(100)
+set.seed(11)
+for (i in seq_along(ordre)) {
+  j <- vars[ordre[i]]
+  rg <- ceiling(100 * rank(Xapp[, j]) / nrow(Xapp))
+  points(phi[, j], i + runif(nrow(Xapp), -0.3, 0.3), pch = 16, cex = 0.35, col = palv[rg])
+}
+axis(2, seq_along(ordre), paste0(noms[vars[ordre]], "  (", f(colMeans(abs(phi))[ordre], 3), ")"), las = 1, tick = FALSE, cex.axis = 0.75)
+legend("bottomright", bty = "n", pch = 16, col = c("#257de0", "#f47230"), legend = c("valeur basse", "valeur haute"), cex = 0.8)
+source_fig()
+```
+
+Entre parenthèses, la contribution absolue moyenne de chaque variable. La lecture confirme les ALE : un VIX en forte hausse la veille (points orange) tire la prévision vers le bas, un S&P 500 qui a fait mieux que le FTSE la tire vers le haut. Les deux variables américaines pèsent à elles seules `r pct(sum(colMeans(abs(phi))[c("d_vix", "ecart_z")]) / sum(colMeans(abs(phi))), 0)` des contributions.
+
+Le graphique montre aussi le risque signalé à la section 2.2. Quelques séances reçoivent une contribution très négative de variables lentes : `r length(extr_us)` séances pour la variation des taux américains (`r mois(extr_us)`) et `r length(extr_mmp)` pour l'écart à la moyenne mobile pondérée à 20 jours (`r mois(extr_mmp)`). XGBoost a appris là des **épisodes** (des configurations rares, concentrées sur quelques semaines), pas une relation stable. Ces séances sont trop rares pour peser dans l'importance hors échantillon, mais c'est exactement le type de règle qui peut se tromper lourdement si la configuration se reproduit dans un autre contexte.
+
+**Interactions.** Les valeurs de Shapley d'interaction séparent, pour chaque séance, l'effet propre de chaque variable de l'effet de chaque paire. Les interactions représentent `r pct(part_inter, 0)` de la contribution absolue totale : XGBoost n'est pas un modèle additif. La paire la plus forte est `r noms[vars[paire[1]]]` × `r noms[vars[paire[2]]]`, mais elle ne représente que `r pct(part_paire, 0)` des interactions. Les interactions sont donc **dispersées** entre de nombreuses paires de variables, sans mécanisme dominant : elles ajustent surtout des particularités de l'échantillon. Elles n'améliorent pas la prévision : les modèles de profondeur 1, sans interaction, font aussi bien que la régression, et XGBoost ne bat pas la régression hors échantillon.
+
+```{r}
+#| label: fig-dependance
+#| fig-cap: "Dépendance des valeurs de Shapley de XGBoost aux deux variables principales, comparée à l'effet linéaire des MCO"
+#| fig-width: 10
+#| fig-height: 4
+par(mfrow = c(1, 2), mar = c(4, 4.5, 2, 1), oma = c(1.5, 0, 0, 0))
+b_mco <- coef(mco_app)[-1]; names(b_mco) <- vars
+for (j in c("d_vix", "ecart_z")) {
+  lim <- quantile(Xapp[, j], c(0.005, 0.995))
+  plot(Xapp[, j], phi[, j], pch = 16, cex = 0.4, col = adjustcolor(coul["XGBoost"], 0.5), xlim = lim,
+       xlab = noms[j], ylab = "Valeur de Shapley (points de %)", main = noms[j], cex.main = 0.95, font.main = 1)
+  abline(h = 0, col = "grey80")
+  xs <- seq(lim[1], lim[2], length.out = 50)
+  lines(xs, b_mco[j] * (xs - mean(Xapp[, j])), col = coul["MCO"], lwd = 2)
+  if (j == "d_vix") legend("bottomleft", bty = "n", cex = 0.8, pch = c(16, NA), lwd = c(NA, 2),
+                           col = coul[c("XGBoost", "MCO")], legend = c("XGBoost (Shapley)", "MCO (coefficient × écart à la moyenne)"))
+}
+source_fig()
+```
+
+Les valeurs de Shapley confirment, séance par séance, le seuil du VIX (le saut vers `r f(coupure, 2)`) et la saturation de l'écart S&P 500 − FTSE au-delà d'un écart-type.
+
+## Lecture économique
+
+Les trois modèles d'arbres et la régression racontent la même histoire, et elle a un sens économique :
+
+1. **Asynchronisme des clôtures.** Wall Street ferme 4 h 30 après Londres. Une hausse du VIX ou une sous-performance du S&P 500 en fin de journée américaine est une nouvelle que le FTSE n'a pas encore intégrée ; il l'intègre à la séance suivante. C'est le seul effet que tous les modèles utilisent, et il ne suppose aucune inefficience du marché : c'est un décalage d'horloge.
+2. **Une réaction asymétrique.** La peur se transmet de New York à Londres, l'apaisement beaucoup moins : seule une hausse nette du VIX déplace la prévision. Et les très grands écarts entre les deux marchés ne se rattrapent pas proportionnellement.
+3. **La livre** n'a qu'un effet faible, que seule la régression exploite ; il va dans le sens attendu (une livre forte pèse sur les revenus étrangers convertis en livres).
+4. **Ni l'analyse technique, ni les taux, ni le risque géopolitique** n'aident à prévoir le rendement du lendemain, quel que soit le modèle.
+
+Les arbres n'apportent donc aucune variable nouvelle. Ils précisent la **forme** du seul effet présent (seuil et saturation), mais cette précision ne se traduit pas par une meilleure prévision que la droite de la régression.
+
+# Prévision sur le test
+
+## Protocole
+
+Les hyperparamètres sont figés à leurs valeurs de l'étape 2. Comme dans l'analyse univariée, chaque modèle est **réestimé tous les 21 séances** (un mois de bourse) sur toutes les données disponibles (fenêtre croissante), puis prévoit à une séance les 21 séances suivantes. La marche aléatoire prévoit $\hat r_t = 0$, soit $\hat P_t = P_{t-1}$.
+
+```{r}
+#| label: prevision-test
+blocs <- split(test, ceiling(seq_along(test) / 21))
+prev_test <- matrix(0, length(test), length(modeles) + 1, dimnames = list(NULL, c("Marche aléatoire", modeles)))
+modeles_test <- list()
+for (b in seq_along(blocs)) {
+  ent <- c(app, test[test < min(blocs[[b]])]); i <- match(blocs[[b]], test)
+  for (m in modeles) {
+    g <- ajuster[[m]](ent)
+    prev_test[i, m] <- g(X[blocs[[b]], , drop = FALSE])
+    if (m == "XGBoost") modeles_test[[b]] <- g
+  }
+}
+y_test <- r_all[test]
+P_reel <- prix$Close[test]; P_prec <- prix$Close[test - 1]
+P_prev <- P_prec * exp(prev_test / 100)
+```
+
+## Résultats
+
+```{r}
+#| label: evaluation-test
+e_rw <- y_test
+ev <- do.call(rbind, lapply(colnames(prev_test), function(m) {
+  e <- y_test - prev_test[, m]; eP <- P_reel - P_prev[, m]; rw <- m == "Marche aléatoire"
+  pt <- if (rw) c(NA, NA) else pesaran_timmermann(y_test, prev_test[, m])
+  data.frame(Modèle = m, `RMSE (points)` = sqrt(mean(eP^2)), `MAE (points)` = mean(abs(eP)),
+             `Erreur / prévision nulle` = mean(e^2) / mean(e_rw^2),
+             `DM contre marche aléatoire (p)` = if (rw) NA else dm_p(e, e_rw),
+             `Clark-West (p)` = if (rw) NA else cw_p(y_test, prev_test[, m]),
+             `DM contre MCO (p)` = if (rw || m == "MCO") NA else dm_p(e, y_test - prev_test[, "MCO"]),
+             `Bon sens (%)` = if (rw) NA else 100 * pt[1], `Pesaran-Timmermann (p)` = pt[2], check.names = FALSE)
+}))
+aff_ev <- ev; aff_ev[c(5:7, 9)] <- lapply(aff_ev[c(5:7, 9)], fp)
+tab(aff_ev, row.names = FALSE, digits = c(0, 2, 2, 4, 0, 0, 0, 1, 0),
+    caption = "Prévision à une séance sur les 250 séances du test (réestimation mensuelle)")
+ve <- function(m, col) ev[ev$Modèle == m, col]
+avec_var <- c("MCO", arbres)
+```
+
+- **Aucun modèle qui utilise les variables ne fait mieux que la marche aléatoire** : leurs rapports d'erreur vont de `r f(min(ev[ev$Modèle %in% avec_var, 4]), 4)` (`r ev$Modèle[ev$Modèle %in% avec_var][which.min(ev[ev$Modèle %in% avec_var, 4])]`) à `r f(max(ev[ev$Modèle %in% avec_var, 4]), 4)`, et aucun Diebold-Mariano n'est significatif. Seule la moyenne historique fait, de très peu, mieux que la marche aléatoire (`r f(ve("Moyenne historique", 4), 4)`, p = `r f(ve("Moyenne historique", 5), 3)`).
+- **La forêt, retenue avant de regarder le test, est le meilleur des modèles à variables** sur le test aussi : la procédure de choix était cohérente.
+- **Le Clark-West** rejette à 5 % pour la régression (p = `r f(ve("MCO", 6), 3)`) et à 10 % pour la forêt (p = `r f(ve("Forêt aléatoire", 6), 3)`). Ce test retranche de l'erreur du modèle le bruit d'estimation de ses paramètres : il indique que l'information des variables existe toujours, mais trop faible pour compenser ce bruit et réduire l'erreur quadratique sur 250 séances.
+- **Le sens du mouvement** n'est pas mieux prévu que par le hasard : `r f(min(ev[-1, 8]), 1)` à `r f(max(ev[-1, 8]), 1)` % de bon sens, aucun Pesaran-Timmermann significatif.
+
+```{r}
+#| label: fig-cumul
+#| fig-cap: "Écart cumulé d'erreur quadratique avec la marche aléatoire sur le test (au-dessus de zéro : le modèle a fait mieux jusqu'à cette date)"
+#| fig-width: 10
+#| fig-height: 4.2
+par(mar = c(3, 4.5, 1, 1), oma = c(1.5, 0, 0, 0))
+cum <- sapply(modeles[-1], function(m) cumsum(e_rw^2 - (y_test - prev_test[, m])^2))
+matplot(prix$Date[test], cum, type = "l", lty = 1, lwd = 2, col = coul[modeles[-1]], xlab = "",
+        ylab = "Écart cumulé (%²)", xaxt = "n")
+axis.Date(1, prix$Date[test], format = "%m/%Y")
+abline(h = 0, col = coul["Marche aléatoire"], lty = 2)
+legend("bottomleft", bty = "n", lwd = 2, col = coul[modeles[-1]], legend = modeles[-1], cex = 0.8, ncol = 2)
+source_fig()
+```
+
+Aucune courbe ne reste au-dessus de zéro : aucun modèle n'a fait mieux que la marche aléatoire de façon durable pendant l'année de test. La forêt est le plus souvent la plus proche de zéro, CART la plus éloignée.
+
+## Pourquoi le gain de la validation croisée ne se retrouve-t-il pas ?
+
+```{r}
+#| label: regle-test
+s_vix <- coupure
+regle <- function(idx) {
+  choc <- X[idx, "d_vix"] >= s_vix
+  c(`Part des séances après un choc de VIX (%)` = 100 * mean(choc),
+    `r moyen après choc (%)` = mean(r_all[idx][choc]), `r moyen sinon (%)` = mean(r_all[idx][!choc]),
+    `Écart (points de %)` = mean(r_all[idx][choc]) - mean(r_all[idx][!choc]),
+    `p (Welch)` = t.test(r_all[idx][choc], r_all[idx][!choc])$p.value)
+}
+regle_tab <- rbind(Apprentissage = regle(app), `Validation croisée` = regle(val_all), Test = regle(test))
+tab(data.frame(Échantillon = rownames(regle_tab), regle_tab, check.names = FALSE, row.names = NULL),
+    digits = c(0, 1, 3, 3, 3, 3), caption = "La règle de CART (choc du VIX la veille) sur chaque échantillon")
+vol_test <- sd(y_test); vol_app <- sd(r_all[app])
+```
+
+La règle de CART résume le signal ; la suivre d'un échantillon à l'autre montre ce qui a changé.
+
+1. **Les chocs n'ont pas disparu, leur effet si.** Les lendemains de hausse du VIX au-delà du seuil sont aussi fréquents sur le test (`r f(regle_tab["Test", 1], 1)` % des séances) que sur l'apprentissage (`r f(regle_tab["Apprentissage", 1], 1)` %). Mais ils ne sont plus suivis d'une baisse du FTSE : l'écart de rendement moyen passe de `r f(regle_tab["Apprentissage", 4], 2)` point sur l'apprentissage (et `r f(regle_tab["Validation croisée", 4], 2)` sur les plis de validation) à `r f(regle_tab["Test", 4], 2)` point sur le test, non significatif (p = `r f(regle_tab["Test", 5], 2)`). L'année de test est aussi plus calme (écart-type des rendements de `r f(vol_test, 2)` % contre `r f(vol_app, 2)` %) : les hausses du VIX y ont été des alertes passagères plutôt que le début de baisses durables.
+2. **Le signal est petit par rapport au bruit.** Même en validation croisée, le meilleur modèle ne réduit l'erreur que de quelques pour cent. Or, d'une année à l'autre, le rapport d'erreur de la régression varie avec un écart-type de `r f(sd(cv_ref["MCO", ]), 3)`, près de deux fois son gain moyen (`r f(1 - mean(cv_ref["MCO", ]), 3)`). Une seule année de test ne peut pas distinguer un tel gain du hasard ; une année défavorable était plausible.
+
+## Une prévision expliquée
+
+Pour illustrer l'explicabilité locale, nous décomposons la prévision de XGBoost la plus pessimiste du test.
+
+```{r}
+#| label: fig-locale
+#| fig-cap: "Décomposition de Shapley de la prévision la plus basse de XGBoost sur le test"
+#| fig-width: 9
+#| fig-height: 4.2
+i0 <- which.min(prev_test[, "XGBoost"]); b0 <- ceiling(i0 / 21)
+bs0 <- environment(modeles_test[[b0]])$bs
+x0 <- X[test[i0], , drop = FALSE]
+s0 <- Reduce(`+`, lapply(bs0, function(b) predict(b, x0, predcontrib = TRUE))) / length(bs0)
+c0 <- s0[1, vars]; o <- order(abs(c0), decreasing = TRUE)
+aff <- c(c0[o[1:5]], `Autres variables` = sum(c0[o[-(1:5)]]))
+par(mar = c(4, 13, 1, 1), oma = c(1.5, 0, 0, 0))
+bp <- barplot(rev(aff), horiz = TRUE, names.arg = rev(c(paste0(noms[names(aff)[1:5]], " = ", f(x0[1, names(aff)[1:5]], 3)), "Autres variables")),
+        las = 1, cex.names = 0.75, border = NA, col = ifelse(rev(aff) < 0, "#257de0", "#f47230"),
+        xlab = "Contribution (points de %)")
+abline(v = 0, col = "grey40")
+source_fig()
+```
+
+Séance du `r format(prix$Date[test[i0]], "%d/%m/%Y")` : XGBoost prévoyait `r f(prev_test[i0, "XGBoost"], 3)` % (prévision moyenne $\phi_0$ = `r f(s0[1, "(Intercept)"], 3)` %) ; le rendement réalisé a été de `r f(y_test[i0], 3)` %. La décomposition se lit directement : la veille, le VIX avait bondi de `r f(100 * (exp(x0[1, "d_vix"]) - 1), 0)` % et le S&P 500 avait fait `r f(abs(x0[1, "ecart_z"]), 1)` écarts-types `r ifelse(x0[1, "ecart_z"] < 0, "moins bien", "mieux")` que le FTSE. Ces deux nouvelles américaines, arrivées après la clôture de Londres, expliquent `r pct(sum(c0[c("d_vix", "ecart_z")]) / sum(c0), 0)` de l'écart de la prévision à sa moyenne. C'est l'asynchronisme des clôtures dans sa forme la plus nette.
+
+# Conclusion {#sec-conclusion}
+
+```{r}
+#| label: conclusion
+r_fam_test <- ev[ev$Modèle == famille, ]
+```
+
+**Démarche.** Trois familles d'arbres ont été réglées par validation croisée respectant l'ordre du temps, comparées sur une erreur honnête qui corrige l'optimisme dû à la recherche d'hyperparamètres, estimées, validées, expliquées, puis évaluées une seule fois sur 250 séances jamais utilisées.
+
+**Résultats.**
+
+- **Hyperparamètres.** Les trois familles convergent vers des modèles **très régularisés** : un CART de `r sum(arbre$frame$var == "<leaf>")` feuilles, une forêt d'arbres peu corrélés à grosses feuilles (`mtry` = `r param_rf$mtry`, `min.node.size` = `r param_rf$min.node.size`), un XGBoost de `r nr_xgb` arbres de profondeur `r param_xgb$max_depth`. C'est la signature d'un signal faible.
+- **Erreur honnête.** Corriger l'optimisme dû à la recherche d'hyperparamètres change le classement : l'avantage apparent de XGBoost (`r f(min(grille_xgb$ratio), 3)`) disparaît (`r f(rowMeans(honnete)["XGBoost"], 3)` en erreur honnête). La forêt est la meilleure famille d'arbres (`r f(rowMeans(honnete)[famille], 3)`), mais la régression linéaire fait mieux (`r f(rowMeans(honnete)["MCO"], 3)`).
+- **Validation.** En validation croisée, la forêt bat la marche aléatoire de façon significative (Diebold-Mariano p `r ifelse(p_dm_rw < 0.001, "< 0,001", paste("=", f(p_dm_rw, 3)))`) et sur chacune des six années ; elle ne fait pas mieux que la régression (p = `r f(p_dm_mco, 3)`).
+- **Explicabilité.** Toute la prévisibilité vient de deux variables, la variation du VIX et l'écart S&P 500 − FTSE de la veille, c'est-à-dire de l'**asynchronisme des clôtures** de Londres et de New York. Les arbres en précisent la forme : effet à seuil et asymétrique pour le VIX, saturé pour l'écart S&P 500. Les interactions de XGBoost (`r pct(part_inter, 0)` des contributions) sont dispersées entre de nombreuses paires et n'améliorent pas la prévision. Les indicateurs techniques, les taux et le risque géopolitique ne servent à rien ; leur importance apparente dans la régression est un artefact de colinéarité.
+- **Test.** Le modèle retenu, `r famille`, a un rapport d'erreur de `r f(r_fam_test$"Erreur / prévision nulle", 4)` à la marche aléatoire (Diebold-Mariano : p = `r f(r_fam_test$"DM contre marche aléatoire (p)", 3)`). C'est le meilleur des modèles à variables, mais aucun ne fait mieux que la marche aléatoire : la relation entre choc du VIX et baisse du FTSE ne s'est pas vérifiée pendant l'année de test.
+
+**Modèle retenu.** Pour la prévision du cours, la **marche aléatoire** reste la référence, en accord avec l'analyse univariée : aucun modèle ne la bat sur le test. Parmi les arbres, la **forêt aléatoire** (`mtry` = `r param_rf$mtry`, `min.node.size` = `r param_rf$min.node.size`, `sample.fraction` = `r f(param_rf$sample.fraction, 1)`, 1 000 arbres) est le meilleur modèle : choisi par une règle fixée à l'avance, validé en validation croisée, le plus régulier d'une année à l'autre et le meilleur des modèles à variables sur le test. Son intérêt principal est **explicatif** : il confirme, sans imposer de forme linéaire, que le seul signal exploitable est l'information américaine postérieure à la clôture de Londres, et qu'il est trop faible et trop instable pour battre la marche aléatoire sur une année.
+
+**Limites.**
+
+- La perte quadratique donne beaucoup de poids aux journées extrêmes ; un critère robuste (Huber, erreur absolue) pourrait classer les modèles autrement.
+- Les variables sont celles du projet ; des variables de volatilité (VIX en niveau, volatilité réalisée) seraient plus adaptées pour prévoir la **variance**, que l'analyse univariée a montrée prévisible, que le rendement.
+- Le gain potentiel (quelques pour cent d'erreur quadratique) ne dit rien d'une stratégie rentable après coûts de transaction.
+
+# Références {.unnumbered}
+
+- Apley, D. W. et Zhu, J. (2020). Visualizing the effects of predictor variables in black box supervised learning models. *Journal of the Royal Statistical Society B*, 82(4), 1059-1086.
+- Bergmeir, C. et Benítez, J. M. (2012). On the use of cross-validation for time series predictor evaluation. *Information Sciences*, 191, 192-213.
+- Bergstra, J. et Bengio, Y. (2012). Random search for hyper-parameter optimization. *Journal of Machine Learning Research*, 13, 281-305.
+- Breiman, L. (2001). Random forests. *Machine Learning*, 45(1), 5-32.
+- Breiman, L., Friedman, J., Olshen, R. et Stone, C. (1984). *Classification and Regression Trees*. Wadsworth.
+- Campbell, J. Y. et Thompson, S. B. (2008). Predicting excess stock returns out of sample. *Review of Financial Studies*, 21(4), 1509-1531.
+- Chen, T. et Guestrin, C. (2016). XGBoost: a scalable tree boosting system. *Proceedings of KDD*, 785-794.
+- Clark, T. E. et West, K. D. (2007). Approximately normal tests for equal predictive accuracy in nested models. *Journal of Econometrics*, 138(1), 291-311.
+- Diebold, F. X. et Mariano, R. S. (1995). Comparing predictive accuracy. *Journal of Business & Economic Statistics*, 13(3), 253-263.
+- Fisher, A., Rudin, C. et Dominici, F. (2019). All models are wrong, but many are useful. *Journal of Machine Learning Research*, 20(177), 1-81.
+- Friedman, J. H. (2001). Greedy function approximation: a gradient boosting machine. *Annals of Statistics*, 29(5), 1189-1232.
+- Gu, S., Kelly, B. et Xiu, D. (2020). Empirical asset pricing via machine learning. *Review of Financial Studies*, 33(5), 2223-2273.
+- Harvey, D., Leybourne, S. et Newbold, P. (1997). Testing the equality of prediction mean squared errors. *International Journal of Forecasting*, 13(2), 281-291.
+- Hastie, T., Tibshirani, R. et Friedman, J. (2009). *The Elements of Statistical Learning*, 2e éd. Springer.
+- Lobato, I., Nankervis, J. C. et Savin, N. E. (2001). Testing for autocorrelation using a modified Box-Pierce Q test. *International Economic Review*, 42(1), 187-205.
+- Lundberg, S. M. et Lee, S.-I. (2017). A unified approach to interpreting model predictions. *Advances in Neural Information Processing Systems*, 30.
+- Lundberg, S. M. et al. (2020). From local explanations to global understanding with explainable AI for trees. *Nature Machine Intelligence*, 2, 56-67.
+- Pesaran, M. H. et Timmermann, A. (1992). A simple nonparametric test of predictive performance. *Journal of Business & Economic Statistics*, 10(4), 461-465.
+- Strobl, C., Boulesteix, A.-L., Zeileis, A. et Hothorn, T. (2007). Bias in random forest variable importance measures. *BMC Bioinformatics*, 8, 25.

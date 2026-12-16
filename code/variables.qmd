@@ -1,0 +1,995 @@
+---
+title: "Variables pour les modèles multivariés"
+subtitle: "Séries temporelles avancées – Projet FTSE 100"
+author: ""
+date: today
+lang: fr
+format:
+  html:
+    toc: true
+    number-sections: false
+    code-fold: false
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+```{r}
+#| label: setup
+#| include: false
+library(readr)
+library(dplyr)
+
+# Données produites par pretraitement.qmd
+dossier <- Find(dir.exists, c("code/données", "projet/code/données", "données"))
+donnees <- read_csv(file.path(dossier, "ftse100_pretraite.csv"), show_col_types = FALSE)
+
+ftse <- donnees |>
+  mutate(Log_Rendement = 100 * (Log_Prix - lag(Log_Prix)))
+
+# Découpe apprentissage et test
+h_test <- 250
+n      <- nrow(ftse)
+train  <- 1:(n - h_test)        # positions des lignes d'apprentissage
+test   <- (n - h_test + 1):n    # positions des 250 dernières lignes
+appr   <- ftse[train, ]         # échantillon d'apprentissage
+```
+
+# Objectif
+
+Les modèles univariés n'utilisent que l'historique du FTSE 100. Pour les modèles multivariés, nous choisissons ici, une par une, les variables explicatives, puis nous les construisons. Elles sont de deux types :
+
+- les **variables macro**, récupérées telles quelles à l'extérieur (GBP/USD, AI-GPR) ;
+- les **variables construites**, calculées à partir des cours (écart S&P 500 – FTSE 100, moyennes mobiles, RSI).
+
+# Variables macro
+
+## GBP/USD
+
+### Pourquoi cette variable ?
+
+Environ les trois quarts du chiffre d'affaires du FTSE 100 sont réalisés hors du Royaume-Uni, en dollars ou en euros. Les entreprises (pétrole, mines, pharmacie, banques) déclarent leurs comptes en livres. Quand la livre baisse, ces revenus en devises valent plus de livres. Les bénéfices, donc le FTSE 100, tendent à monter. Quand la livre monte, c'est l'inverse.
+
+### Récupération
+
+La série vient de **FRED** (base de la Réserve fédérale de Saint-Louis) sous l'identifiant `DEXUSUK` : nombre de **dollars pour une livre**, une valeur par jour ouvré. Elle est téléchargée une seule fois, puis lue depuis `code/données/`.
+
+```{r}
+fichier <- file.path(dossier, "FRED_DEXUSUK.csv")
+
+if (!file.exists(fichier)) {
+  download.file("https://fred.stlouisfed.org/graph/fredgraph.csv?id=DEXUSUK",
+                fichier, quiet = TRUE)
+}
+
+gbpusd <- read_csv(fichier, na = c("", "."), show_col_types = FALSE) |>
+  setNames(c("Date", "GBPUSD"))
+
+head(gbpusd[!is.na(gbpusd$GBPUSD) & gbpusd$Date >= "2010-01-04", ])
+range(gbpusd$Date)
+```
+
+### Rendement
+
+Le **log-rendement** de la livre est la variation relative du taux de change d'une séance à l'autre :
+
+$$r^{\text{GBP}}_t = \log\frac{\text{GBPUSD}_t}{\text{GBPUSD}_{t-1}}.$$
+
+Le taux GBPUSD est le prix d'**une livre en dollars**. Son signe se lit donc directement :
+
+- **rendement positif** : une livre vaut plus de dollars, la **livre monte** ;
+- **rendement négatif** : une livre vaut moins de dollars, la **livre baisse**.
+
+Exemple : si le taux passe de 1,30 à 1,313, le rendement vaut $\log(1{,}313/1{,}30) \approx +1\,\%$ : la livre a gagné 1 % face au dollar. Si le taux passe de 1,30 à 1,287, le rendement vaut $\approx -1\,\%$ : la livre a perdu 1 %.
+
+Avec la logique de la section précédente, on s'attend à un lien **négatif** avec le FTSE 100 : livre qui baisse, FTSE qui monte.
+
+Le marché des changes et la Bourse de Londres n'ont pas les mêmes jours fériés. Nous gardons **les dates du FTSE** ; quand le taux n'est pas coté un jour donné (jour férié américain), nous reprenons la dernière valeur connue, et le rendement de ce jour est alors nul.
+
+```{r}
+aligne <- ftse |>
+  select(Date) |>
+  full_join(gbpusd, by = "Date") |>
+  arrange(Date) |>
+  tidyr::fill(GBPUSD, .direction = "down") |>
+  semi_join(ftse, by = "Date")
+
+# Séances du FTSE sans cotation propre de la livre
+sum(!ftse$Date %in% gbpusd$Date[!is.na(gbpusd$GBPUSD)])
+
+aligne$r_gbpusd <- c(NA, diff(log(aligne$GBPUSD)))
+
+nrow(aligne) == nrow(ftse)
+summary(aligne$r_gbpusd)
+sd(aligne$r_gbpusd, na.rm = TRUE)
+```
+
+### Graphique
+
+```{r}
+#| fig-width: 10
+#| fig-height: 4
+plot(aligne$Date, aligne$r_gbpusd, type = "l", col = "grey40",
+     main = "Log-rendements du GBPUSD", xlab = "", ylab = "Log-rendement")
+abline(h = 0, col = "grey70")
+
+# Début de la période de test
+abline(v = ftse$Date[test[1]], col = "red", lty = 2)
+
+# Points rouges : les 1 % de jours aux variations les plus fortes (en valeur absolue)
+seuil <- quantile(abs(aligne$r_gbpusd), 0.99, na.rm = TRUE)
+hors  <- which(abs(aligne$r_gbpusd) > seuil)
+points(aligne$Date[hors], aligne$r_gbpusd[hors], col = "red", pch = 19, cex = 0.6)
+
+# Les deux plus grands chocs sont datés
+extremes <- order(aligne$r_gbpusd)[1:2]
+text(aligne$Date[extremes], aligne$r_gbpusd[extremes],
+     labels = format(aligne$Date[extremes], "%d/%m/%Y"), pos = 4, cex = 0.8)
+
+legend("bottomleft", bty = "n", cex = 0.85,
+       legend = c(sprintf("1 %% des jours les plus extrêmes (|r| > %.2f %%)", 100 * seuil),
+                  "Début de la période de test"),
+       col = c("red", "red"), pch = c(19, NA), lty = c(NA, 2), pt.cex = c(0.6, NA))
+mtext("Source : FRED (série DEXUSUK)", side = 1, line = 3, adj = 1, cex = 0.8, col = "grey40")
+
+c(seuil = seuil, nombre_de_jours = length(hors))
+```
+
+### Corrélation avec le FTSE
+
+Nous mesurons, sur l'**apprentissage**, la corrélation entre le rendement de la livre du jour $t$ et le rendement du FTSE décalé de $k$ séances :
+
+- $k = 0$ : le **même jour** ;
+- $k = 1$ : le FTSE du **lendemain**, c'est la seule corrélation utilisable pour prévoir ;
+- $k < 0$ : le FTSE des jours **précédents**.
+
+```{r}
+rf <- ftse$Log_Rendement
+rg <- aligne$r_gbpusd
+
+decalages <- -2:3
+correlation <- sapply(decalages, function(k) {
+  t <- train[train + k >= 1]
+  cor(rf[t + k], rg[t], use = "complete.obs")
+})
+
+knitr::kable(data.frame(k = decalages, Correlation = round(correlation, 3),
+                        Significative = abs(correlation) > 1.96 / sqrt(length(train) - 1)),
+             row.names = FALSE)
+
+# Borne de significativité à 5 %
+1.96 / sqrt(length(train) - 1)
+
+# Même jour, sans les deux jours du Brexit
+sans_brexit <- setdiff(train, which(ftse$Date %in% as.Date(c("2016-06-24", "2016-06-27"))))
+cor(rf[sans_brexit], rg[sans_brexit], use = "complete.obs")
+```
+
+## AI-GPR (risque géopolitique)
+
+### Pourquoi cette variable ?
+
+L'AI-GPR est un indice **quotidien** de risque géopolitique : plus il est élevé, plus l'actualité parle de guerres, de sanctions ou de tensions entre pays. Le FTSE 100 contient de grands groupes pétroliers, miniers et de défense, sensibles à ce type de chocs. Nous attendons surtout un effet sur **l'agitation** du marché (la volatilité), plus que sur le sens de la hausse ou de la baisse.
+
+### Récupération
+
+```{r}
+# Source : https://www.matteoiacoviello.com/ai_gpr.html#downloads
+# Le fichier contient plusieurs indices : nous gardons l'indice principal, GPR_AI
+gpr <- read_csv(file.path(dossier, "AI_GPR.csv"), show_col_types = FALSE) |>
+  select(Date, AI_GPR = GPR_AI)
+
+head(gpr)
+range(gpr$Date)
+summary(gpr$AI_GPR)
+```
+
+L'indice a une valeur **tous les jours, week-ends compris** : il n'y a donc pas de jour sans cotation à combler. Nous prenons sa valeur aux dates du FTSE.
+
+```{r}
+gpr_ftse <- left_join(ftse |> select(Date), gpr, by = "Date")
+
+# Séances du FTSE sans valeur de l'AI-GPR
+sum(is.na(gpr_ftse$AI_GPR))
+```
+
+L'indice couvre toute la période du FTSE (il va jusqu'au 2026-11-30) : aucune séance n'est sans valeur.
+
+### Écart standardisé de l'AI-GPR
+
+L'indice est très irrégulier d'un jour à l'autre (voir le graphique) : nous travaillons sur son **logarithme**, qui réduit les pics, puis nous le standardisons avec la même méthode que pour l'écart S&P 500 – FTSE 100 (détaillée plus bas, dans la partie sur les variables construites) : écart à la moyenne des 250 dernières séances, divisé par l'écart-type sur la même fenêtre.
+
+Concrètement, l'écart standardisé compare la valeur du jour à son niveau habituel sur les 250 dernières séances : on mesure l'écart avec la variation habituelle :
+
+$$z = \frac{\text{valeur du jour} - \text{niveau habituel}}{\text{variation habituelle}}.$$
+
+- $z = 0$ : exactement le niveau habituel ;
+- $z = +1$ : une fluctuation habituelle au-dessus ;
+- $z = +4$ : quatre fluctuations au-dessus, donc très inhabituel.
+
+| Date | Indice du jour | Niveau habituel | Rapport | $z$ | Lecture |
+|------------|------------|------------|------------|------------|---------------|
+| 2024-05-15 | 226 | 158 | ×1,4 | +1,15 | un peu élevé, banal |
+| 2023-10-09 (lendemain de l'attaque du Hamas) | 363 | 133 | ×2,7 | +4,2 | très élevé |
+| 2022-02-25 (invasion de l'Ukraine) | 512 | 90 | ×5,7 | +4,8 | le plus extrême de la série |
+| 2020-04-15 (Covid) | 24 | 101 | ×0,24 | −3,8 | très bas |
+
+```{r}
+k <- 250
+
+# Moyenne et écart-type glissants sur les 250 dernières séances (séance du jour comprise)
+glisse <- function(x, f) zoo::rollapplyr(x, width = k, FUN = f, fill = NA)
+
+log_gpr <- log(gpr_ftse$AI_GPR)
+
+z_gpr <- (log_gpr - glisse(log_gpr, mean)) / glisse(log_gpr, sd)
+
+summary(z_gpr)
+
+# Variation d'un jour à l'autre : corrélation avec la variation précédente
+acf(diff(log(gpr$AI_GPR)), lag.max = 1, plot = FALSE)$acf[2]
+```
+
+Une corrélation de la variation quotidienne proche de −0,5 indique un **bruit de mesure** important : une valeur anormalement haute est souvent suivie d'un retour au niveau normal.
+
+### Graphique
+
+```{r}
+#| fig-width: 10
+#| fig-height: 7
+par(mfrow = c(2, 1), mar = c(3, 4, 3, 1))
+
+# Indice brut
+plot(gpr_ftse$Date, gpr_ftse$AI_GPR, type = "l", col = "grey40",
+     main = "Indice AI-GPR", xlab = "", ylab = "Indice")
+abline(v = ftse$Date[test[1]], col = "red", lty = 2)
+legend("topleft", bty = "n", cex = 0.85, legend = "Début de la période de test",
+       col = "red", lty = 2)
+
+# Écart standardisé
+par(mar = c(4, 4, 3, 1))
+plot(ftse$Date, z_gpr, type = "l", col = "grey40",
+     main = "Écart standardisé de l'AI-GPR (logarithme, fenêtre de 250 séances)",
+     xlab = "", ylab = "Écart standardisé")
+abline(h = 0, col = "grey70")
+abline(v = ftse$Date[test[1]], col = "red", lty = 2)
+
+seuil_g <- quantile(abs(z_gpr), 0.99, na.rm = TRUE)
+hors_g  <- which(abs(z_gpr) > seuil_g)
+points(ftse$Date[hors_g], z_gpr[hors_g], col = "red", pch = 19, cex = 0.6)
+
+legend("topleft", bty = "n", cex = 0.85,
+       legend = c(sprintf("1 %% des jours les plus extrêmes (|z| > %.1f)", seuil_g),
+                  "Début de la période de test"),
+       col = c("red", "red"), pch = c(19, NA), lty = c(NA, 2), pt.cex = c(0.6, NA))
+mtext("Source : Iacoviello, AI-GPR (matteoiacoviello.com/ai_gpr.html)", side = 1, line = 3,
+      adj = 1, cex = 0.8, col = "grey40")
+
+par(mfrow = c(1, 1))
+
+c(seuil = seuil_g, nombre_de_jours = length(hors_g))
+```
+
+### Corrélation avec le FTSE
+
+Nous mesurons, sur l'apprentissage, la corrélation entre l'écart standardisé du jour $t$ et le **rendement** du FTSE de $t+1$, puis son **agitation** $|r_{t+1}|$ (valeur absolue du rendement), car l'effet attendu porte surtout sur la volatilité.
+
+```{r}
+# Mêmes lignes que pour l'écart S&P 500 – FTSE 100 : à partir de la 251e séance (2010-12-29)
+app_g <- train[train >= k + 1 & train + 1 <= max(train)]
+
+c(`avec le rendement (t+1)`  = cor(rf[app_g + 1],      z_gpr[app_g], use = "complete.obs"),
+  `avec |rendement| (t+1)`   = cor(abs(rf[app_g + 1]), z_gpr[app_g], use = "complete.obs"),
+  borne_5pct                 = 1.96 / sqrt(length(app_g)))
+```
+
+## VIX
+
+### Pourquoi cette variable ?
+
+Le **VIX** est l'indice de volatilité du S&P 500, surnommé « indice de la peur » : il mesure l'agitation que les investisseurs anticipent à un mois sur Wall Street. Il monte quand ils craignent une baisse et il bondit les jours de chute. Wall Street ferme après Londres : la variation du VIX du jour $t$ résume la nervosité américaine de la fin de journée, que le FTSE n'a pas encore intégrée.
+
+### Récupération
+
+```{r}
+vix <- read_csv(file.path(dossier, "VIX_D1.csv"), show_col_types = FALSE) |>
+  select(Date, VIX = Close)
+
+head(vix)
+range(vix$Date)
+```
+
+Comme pour le S&P 500, nous gardons les dates du FTSE et nous reprenons la dernière valeur connue les jours fériés américains.
+
+```{r}
+aligne_vix <- ftse |>
+  select(Date) |>
+  full_join(vix, by = "Date") |>
+  arrange(Date) |>
+  tidyr::fill(VIX, .direction = "down") |>
+  semi_join(ftse, by = "Date")
+
+# Séances du FTSE sans cotation propre du VIX
+sum(!ftse$Date %in% vix$Date)
+
+summary(aligne_vix$VIX)
+```
+
+### Variation du VIX
+
+Nous prenons la **variation logarithmique** d'une séance à l'autre :
+
+$$\Delta \text{VIX}_t = \log\frac{\text{VIX}_t}{\text{VIX}_{t-1}}.$$
+
+Positive : la peur augmente. Négative : elle baisse. Nous gardons la variation et non le niveau, car le niveau du VIX n'a aucun lien avec le rendement du lendemain (corrélation $-0{,}005$, calculée ci-dessous).
+
+```{r}
+d_vix <- c(NA, diff(log(aligne_vix$VIX)))
+
+summary(d_vix)
+sd(d_vix, na.rm = TRUE)
+```
+
+### Graphique
+
+```{r}
+#| fig-width: 10
+#| fig-height: 4
+plot(ftse$Date, d_vix, type = "l", col = "grey40", ylim = c(min(d_vix, na.rm = TRUE), 1.1),
+     main = "Variation logarithmique du VIX", xlab = "", ylab = "Variation du VIX")
+abline(h = 0, col = "grey70")
+abline(v = ftse$Date[test[1]], col = "red", lty = 2)
+
+# Points rouges : les 1 % de jours aux variations les plus fortes (en valeur absolue)
+seuil_v <- quantile(abs(d_vix), 0.99, na.rm = TRUE)
+hors_v  <- which(abs(d_vix) > seuil_v)
+points(ftse$Date[hors_v], d_vix[hors_v], col = "red", pch = 19, cex = 0.6)
+
+# Les deux plus grandes hausses sont datées
+hausses <- order(d_vix, decreasing = TRUE)[1:2]
+text(ftse$Date[hausses], d_vix[hausses], labels = format(ftse$Date[hausses], "%d/%m/%Y"),
+     pos = c(4, 2), cex = 0.8)
+
+legend("topleft", bty = "n", cex = 0.85,
+       legend = c(sprintf("1 %% des jours les plus extrêmes (|variation| > %.2f)", seuil_v),
+                  "Début de la période de test"),
+       col = c("red", "red"), pch = c(19, NA), lty = c(NA, 2), pt.cex = c(0.6, NA))
+mtext("Source : Données VIX, Yahoo Finance", side = 1, line = 3, adj = 1, cex = 0.8, col = "grey40")
+
+c(seuil = seuil_v, nombre_de_jours = length(hors_v))
+```
+
+### Corrélation avec le FTSE
+
+Corrélation, sur l'apprentissage (à partir du 2010-12-29), entre la variation du VIX du jour $t$ et le rendement du FTSE décalé de $k$ séances.
+
+```{r}
+decalages <- -2:3
+app_v <- train[train >= 251]
+
+correlation_vix <- sapply(decalages, function(k) {
+  lignes <- app_v[app_v + k >= 1 & app_v + k <= max(train)]
+  cor(rf[lignes + k], d_vix[lignes], use = "complete.obs")
+})
+
+knitr::kable(data.frame(k = decalages, Correlation = round(correlation_vix, 3)),
+             row.names = FALSE)
+
+# Borne de significativité à 5 %
+1.96 / sqrt(length(app_v))
+
+# Niveau du VIX (en logarithme) et rendement du lendemain
+lignes <- app_v[app_v + 1 <= max(train)]
+cor(rf[lignes + 1], log(aligne_vix$VIX)[lignes], use = "complete.obs")
+```
+
+## Taux d'intérêt
+
+### Pourquoi ces variables ?
+
+Quand les taux montent, l'argent coûte plus cher : les entreprises empruntent moins et les placements sans risque deviennent plus attractifs face aux actions. Nous prenons un taux par pays :
+
+- **États-Unis** : le rendement des obligations d'État à **10 ans** (`DGS10`), référence mondiale du coût de l'argent à long terme ;
+- **Royaume-Uni** : le **SONIA** (`IUDSOIA`), taux au jour le jour de la livre, qui suit le taux directeur de la Banque d'Angleterre.
+
+### Récupération
+
+Les deux séries viennent de FRED et sont téléchargées une seule fois.
+
+```{r}
+series_taux <- c("DGS10", "IUDSOIA")
+
+for (id in series_taux) {
+  fichier <- file.path(dossier, paste0("FRED_", id, ".csv"))
+  if (!file.exists(fichier)) {
+    download.file(paste0("https://fred.stlouisfed.org/graph/fredgraph.csv?id=", id),
+                  fichier, quiet = TRUE)
+  }
+}
+
+lire_taux <- function(id, nom) {
+  read_csv(file.path(dossier, paste0("FRED_", id, ".csv")),
+           na = c("", "."), show_col_types = FALSE) |>
+    setNames(c("Date", nom))
+}
+
+taux_brut <- full_join(lire_taux("DGS10", "US"), lire_taux("IUDSOIA", "UK"), by = "Date")
+
+range(taux_brut$Date)
+```
+
+Alignement sur les dates du FTSE, avec la dernière valeur connue les jours fériés :
+
+```{r}
+aligne_taux <- ftse |>
+  select(Date) |>
+  full_join(taux_brut, by = "Date") |>
+  arrange(Date) |>
+  tidyr::fill(US, UK, .direction = "down") |>
+  semi_join(ftse, by = "Date")
+
+colSums(is.na(aligne_taux))
+summary(aligne_taux[, c("US", "UK")])
+```
+
+### Graphique des niveaux
+
+```{r}
+#| fig-width: 10
+#| fig-height: 4
+plot(aligne_taux$Date, aligne_taux$US, type = "l", col = "blue", lwd = 2,
+     main = "Taux d'intérêt américain à 10 ans et SONIA britannique",
+     xlab = "", ylab = "Taux (%)", ylim = c(0, 6.5))
+lines(aligne_taux$Date, aligne_taux$UK, col = "red", lwd = 2)
+abline(v = ftse$Date[test[1]], col = "grey40", lty = 2)
+legend("topleft", bty = "n", legend = c("États-Unis, 10 ans (DGS10)", "Royaume-Uni, SONIA (IUDSOIA)",
+                                        "Début de la période de test"),
+       col = c("blue", "red", "grey40"), lty = c(1, 1, 2), lwd = c(2, 2, 1))
+mtext("Source : FRED (DGS10, IUDSOIA)", side = 1, line = 3, adj = 1, cex = 0.8, col = "grey40")
+```
+
+### Construction
+
+Un niveau de taux ne se compare pas d'une période à l'autre (de 0,05 % à 5 %). Nous voulons savoir si le taux **monte ou baisse**. Deux constructions ne conviennent pas :
+
+- **L'écart standardisé** (comme pour l'AI-GPR) : le SONIA reste presque constant pendant des mois, donc son écart-type sur 250 séances devient minuscule et le z-score explose.
+- **La variation sur un jour** : pour le SONIA, elle est minuscule presque tous les jours (moins de 0,01 point dans 94 % des cas), avec de rares sauts de 0,25 à 0,5 point les jours de décision de la Banque d'Angleterre. La corrélation qu'on y observe vient de ces quelques sauts.
+
+```{r}
+z_us <- (aligne_taux$US - glisse(aligne_taux$US, mean)) / glisse(aligne_taux$US, sd)
+z_uk <- (aligne_taux$UK - glisse(aligne_taux$UK, mean)) / glisse(aligne_taux$UK, sd)
+
+# Étendue de l'écart standardisé : raisonnable aux États-Unis, absurde au Royaume-Uni
+rbind(US = range(z_us, na.rm = TRUE), UK = range(z_uk, na.rm = TRUE))
+```
+
+Nous retenons la **variation sur 20 séances** (environ un mois), en points de pourcentage : le taux du jour moins le taux d'il y a 20 séances. Elle est positive quand les taux montent depuis un mois.
+
+```{r}
+variation_20 <- function(x, n = 20) x - c(rep(NA, n), head(x, -n))
+
+var20_us <- variation_20(aligne_taux$US)
+var20_uk <- variation_20(aligne_taux$UK)
+
+summary(data.frame(var20_us, var20_uk))
+```
+
+### Corrélation avec le FTSE
+
+```{r}
+lignes <- train[train >= 251 & train + 1 <= max(train)]
+
+resultat_taux <- sapply(list(var20_us = var20_us, var20_uk = var20_uk), function(x) {
+  c(correlation = cor(rf[lignes + 1], x[lignes], use = "complete.obs"),
+    borne_5pct  = 1.96 / sqrt(length(lignes)))
+})
+
+knitr::kable(round(t(resultat_taux), 3))
+```
+
+# Variables construites
+
+## Écart standardisé S&P 500 – FTSE 100
+
+### Pourquoi cette variable ?
+
+Wall Street ferme **après** Londres. Si le S&P 500 fait mieux ou moins bien que le FTSE le jour $t$, une partie de l'écart n'est pas encore intégrée par le FTSE et peut se rattraper le lendemain. Nous mesurons cet écart en **standardisant** chaque rendement (pour qu'ils soient comparables), puis en prenant la différence :
+
+$$z_t = \underbrace{\frac{r^{SP}_t - \bar r^{SP}_t}{\sigma^{SP}_t}}_{z^{SP}_t} - \underbrace{\frac{r^{FTSE}_t - \bar r^{FTSE}_t}{\sigma^{FTSE}_t}}_{z^{FTSE}_t}.$$
+
+- $z_t > 0$ : le S&P 500 a **fait mieux** que le FTSE ce jour-là ;
+- $z_t < 0$ : le S&P 500 a **fait moins bien**.
+
+### Moyenne et écart-type glissants
+
+La moyenne $\bar r_t$ et l'écart-type $\sigma_t$ sont calculés sur les **250 dernières séances** (environ un an), séance du jour comprise. Ils changent donc au fil du temps : un mouvement de 1 % compte plus dans une période calme que dans une période agitée.
+
+**Conséquence.** Il faut 250 rendements pour calculer la première valeur. Les 250 premières séances n'ont donc pas de z-score, et nous ne les utilisons pas : **l'entraînement des modèles multivariés commence fin 2010** (première valeur le 29 décembre 2010, soit en pratique en 2011), et non en janvier 2010. L'apprentissage passe de 4018 à 3768 lignes. Le test n'est pas touché.
+
+**Comment ça se déroule**
+
+| Date | Fenêtre utilisée pour la moyenne et l'écart-type | Z-score |
+|--------------------|-----------------------------------|------------------|
+| 2010-01-04 à 2010-12-28 | pas assez de rendements (le premier rendement est le 5 janvier) | aucun (manquant) |
+| 2010-12-29 | 250 rendements : du 2010-01-05 au 2010-12-29 | première valeur (0,40) |
+| 2010-12-30 | du 2010-01-06 au 2010-12-30 | 0,25 |
+
+À chaque nouvelle date, la fenêtre avance d'une séance : le jour le plus ancien sort, le jour du jour entre.
+
+### Récupération du S&P 500
+
+```{r}
+sp500 <- read_csv(file.path(dossier, "SP500_D1.csv"), show_col_types = FALSE) |>
+  select(Date, SP500 = Close)
+
+head(sp500)
+range(sp500$Date)
+```
+
+La Bourse de New York a ses propres jours fériés. Comme pour la livre, nous gardons **les dates du FTSE** et, quand le S&P 500 n'est pas coté, nous reprenons la dernière valeur connue.
+
+```{r}
+aligne_sp <- ftse |>
+  select(Date) |>
+  full_join(sp500, by = "Date") |>
+  arrange(Date) |>
+  tidyr::fill(SP500, .direction = "down") |>
+  semi_join(ftse, by = "Date")
+
+# Séances du FTSE sans cotation propre du S&P 500
+sum(!ftse$Date %in% sp500$Date)
+
+nrow(aligne_sp) == nrow(ftse)
+```
+
+### Log-rendement du S&P 500
+
+```{r}
+r_sp500 <- c(NA, diff(log(aligne_sp$SP500)))
+
+summary(r_sp500)
+sd(r_sp500, na.rm = TRUE)
+```
+
+### Rendement standardisé du S&P 500
+
+$z^{SP}_t$ : le rendement du jour, moins la moyenne des 250 dernières séances, divisé par leur écart-type.
+
+```{r}
+z_sp <- (r_sp500 - glisse(r_sp500, mean)) / glisse(r_sp500, sd)
+
+summary(z_sp)
+```
+
+### Rendement standardisé du FTSE 100
+
+$z^{FTSE}_t$ : même construction avec le log-rendement du FTSE.
+
+```{r}
+rf <- ftse$Log_Rendement
+
+z_ftse <- (rf - glisse(rf, mean)) / glisse(rf, sd)
+
+summary(z_ftse)
+```
+
+### Écart standardisé
+
+$z_t = z^{SP}_t - z^{FTSE}_t$.
+
+```{r}
+ecart_z <- z_sp - z_ftse
+
+summary(ecart_z)
+```
+
+### Contrôle
+
+```{r}
+premiere <- min(which(!is.na(ecart_z)))
+
+# Première séance avec un z-score, et lignes d'apprentissage restantes
+ftse$Date[premiere]
+c(manquants = sum(is.na(ecart_z)), apprentissage_restant = sum(train >= premiere))
+
+head(data.frame(Date = ftse$Date, r_ftse = rf, r_sp500 = r_sp500,
+                z_sp = z_sp, z_ftse = z_ftse, ecart_z = ecart_z)[premiere:(premiere + 4), ], 5)
+
+# Recalcul à la main pour une date : doit donner la même valeur
+t <- premiere + 100
+fen <- (t - k + 1):t
+((r_sp500[t] - mean(r_sp500[fen])) / sd(r_sp500[fen])) -
+  ((rf[t] - mean(rf[fen])) / sd(rf[fen])) - ecart_z[t]
+```
+
+### Graphique
+
+```{r}
+#| fig-width: 10
+#| fig-height: 4
+par(oma = c(1.5, 0, 0, 0))  # place pour la source
+plot(ftse$Date, ecart_z, type = "l", col = "grey40",
+     main = "Écart standardisé S&P 500 – FTSE 100", xlab = "", ylab = "Écart standardisé")
+abline(h = 0, col = "grey70")
+
+# Début de la période de test
+abline(v = ftse$Date[test[1]], col = "red", lty = 2)
+
+# Points rouges : les 1 % de jours aux écarts les plus forts (en valeur absolue)
+seuil <- quantile(abs(ecart_z), 0.99, na.rm = TRUE)
+hors  <- which(abs(ecart_z) > seuil)
+points(ftse$Date[hors], ecart_z[hors], col = "red", pch = 19, cex = 0.6)
+
+# Les quatre plus grands écarts sont datés
+extremes <- order(abs(ecart_z), decreasing = TRUE)[1:4]
+cote <- ifelse(ftse$Date[extremes] < as.Date("2018-06-01") | ftse$Date[extremes] > as.Date("2022-01-01"), 2, 4)
+text(ftse$Date[extremes], ecart_z[extremes],
+     labels = format(ftse$Date[extremes], "%d/%m/%Y"), pos = cote, cex = 0.8)
+
+legend("topleft", bty = "n", cex = 0.85,
+       legend = c(sprintf("1 %% des jours les plus extrêmes (|z| > %.1f)", seuil),
+                  "Début de la période de test"),
+       col = c("red", "red"), pch = c(19, NA), lty = c(NA, 2), pt.cex = c(0.6, NA))
+mtext("Source : Données S&P 500 et FTSE 100, Yahoo Finance", side = 1, outer = TRUE, line = 0, adj = 1, cex = 0.8, col = "grey40")
+
+c(seuil = seuil, nombre_de_jours = length(hors))
+```
+
+### Les quatre jours les plus extrêmes
+
+| Date | FTSE 100 | S&P 500 | Ce qui s'est passé |
+|----------------|----------------|----------------|-----------------------|
+| **2025-04-09** | −3,0 % | +9,1 % | Les États-Unis annoncent en cours de séance une **pause de 90 jours des droits de douane**. L'annonce tombe après la clôture de Londres : le FTSE ne la reflète pas encore. |
+| **2025-04-10** | +3,0 % | −3,5 % | Le FTSE **rattrape** la hausse américaine de la veille, alors que Wall Street en reprend une partie. |
+| **2018-02-06** | −2,7 % | +1,7 % | Wall Street avait chuté de 4,2 % la veille, après la clôture de Londres (« Volmageddon », explosion du VIX). Le FTSE **absorbe la baisse** le 6, pendant que New York rebondit. |
+| **2018-12-27** | −1,5 % | +5,7 % | **Artefact de calendrier** : Londres était fermée les 25 et 26 décembre. Le rendement du S&P 500 entre le 24 et le 27 regroupe deux séances (+4,8 % le 26 et +0,9 % le 27). |
+
+Les trois premiers sont des **vrais décalages d'horaire** : un choc américain après la clôture de Londres, que le FTSE intègre le lendemain. C'est l'effet que nous voulons capter. Le dernier vient du regroupement de deux séances américaines sur une seule date du FTSE.
+
+### Corrélation avec le FTSE
+
+Comme pour la livre, nous mesurons, sur l'**apprentissage** (à partir du 2010-12-29), la corrélation entre l'écart standardisé du jour $t$ et le rendement du FTSE décalé de $k$ séances. Pour comparer, nous ajoutons le rendement brut du S&P 500.
+
+```{r}
+decalages <- -2:3
+app <- train[train >= premiere]    # lignes d'apprentissage avec un z-score
+
+cor_decale <- function(x) {
+  sapply(decalages, function(k) cor(rf[app + k], x[app], use = "complete.obs"))
+}
+
+correlation_z  <- cor_decale(ecart_z)
+correlation_sp <- cor_decale(r_sp500)
+
+knitr::kable(data.frame(k = decalages,
+                        Ecart_standardise = round(correlation_z, 3),
+                        Rendement_SP500   = round(correlation_sp, 3)),
+             row.names = FALSE)
+
+# Borne de significativité à 5 %
+1.96 / sqrt(length(app))
+```
+
+## Moyennes mobiles
+
+### Pourquoi ces variables ?
+
+Le cours varie beaucoup d'un jour à l'autre. Une **moyenne mobile** lisse ces variations et donne la **tendance récente**. L'écart entre le cours du jour et sa moyenne mobile indique si le marché est au-dessus de sa tendance (il a monté vite) ou au-dessous (il a baissé vite). Cet écart peut annoncer un retour vers la tendance, ou au contraire une tendance qui se poursuit.
+
+Nous calculons deux moyennes, sur **5 séances** (une semaine) et **20 séances** (un mois), chacune en deux versions :
+
+- **simple** : moyenne des $n$ derniers cours, chaque jour pesant pareil ;
+- **pondérée** : les jours récents pèsent plus. Le poids vaut $n$ pour aujourd'hui, $n-1$ pour hier, …, 1 pour le plus ancien, divisé par la somme des poids. Pour $n = 5$ : poids $5, 4, 3, 2, 1$ sur 15. Elle réagit plus vite aux changements.
+
+Les moyennes mobiles sont des **niveaux de prix** (de 5 400 à 9 900 points selon l'année) : on ne peut pas les comparer d'une année à l'autre. Nous gardons donc l'**écart relatif** entre le cours et la moyenne :
+
+$$\text{écart}_t = \log\frac{P_t}{\text{MM}_t}.$$
+
+Il est positif quand le cours est au-dessus de sa moyenne, négatif sinon. Toutes les moyennes incluent le cours de la séance du jour, connu à la clôture.
+
+### Construction
+
+```{r}
+# Moyenne mobile simple et pondérée (poids n pour le jour, 1 pour le plus ancien)
+mm_simple   <- function(x, n) zoo::rollmeanr(x, n, fill = NA)
+mm_ponderee <- function(x, n) {
+  zoo::rollapplyr(x, n, function(v) sum(v * seq_len(n)) / sum(seq_len(n)), fill = NA)
+}
+
+prix <- ftse$Close
+
+ecart_mm5   <- log(prix / mm_simple(prix, 5))
+ecart_mm20  <- log(prix / mm_simple(prix, 20))
+ecart_mmp5  <- log(prix / mm_ponderee(prix, 5))
+ecart_mmp20 <- log(prix / mm_ponderee(prix, 20))
+
+summary(data.frame(ecart_mm5, ecart_mm20, ecart_mmp5, ecart_mmp20))
+```
+
+### Contrôle sur un exemple
+
+```{r}
+j <- 100                      # une séance quelconque
+cours <- prix[(j - 4):j]      # les 5 derniers cours
+poids <- 5:1                  # le plus récent (dernier cours) pèse 5
+
+data.frame(Date  = ftse$Date[(j - 4):j], Cours = cours, Poids = rev(poids))
+
+c(simple_a_la_main   = mean(cours),
+  simple_fonction    = mm_simple(prix, 5)[j],
+  ponderee_a_la_main = sum(cours * rev(poids)) / sum(poids),
+  ponderee_fonction  = mm_ponderee(prix, 5)[j])
+```
+
+### Graphique de l'écart à la moyenne mobile à 5 séances
+
+```{r}
+#| fig-width: 10
+#| fig-height: 4
+plot(ftse$Date, ecart_mm5, type = "l", col = "grey40",
+     main = "Écart du cours à sa moyenne mobile simple à 5 séances",
+     xlab = "", ylab = "log(cours / moyenne mobile)")
+abline(h = 0, col = "grey70")
+
+# Début de la période de test
+abline(v = ftse$Date[test[1]], col = "red", lty = 2)
+
+# Points rouges : les 1 % de jours aux écarts les plus forts (en valeur absolue)
+seuil_m <- quantile(abs(ecart_mm5), 0.99, na.rm = TRUE)
+hors_m  <- which(abs(ecart_mm5) > seuil_m)
+points(ftse$Date[hors_m], ecart_mm5[hors_m], col = "red", pch = 19, cex = 0.6)
+
+# Les deux plus grands écarts sont datés
+extremes_m <- order(abs(ecart_mm5), decreasing = TRUE)[1:2]
+text(ftse$Date[extremes_m], ecart_mm5[extremes_m],
+     labels = format(ftse$Date[extremes_m], "%d/%m/%Y"),
+     pos = ifelse(ecart_mm5[extremes_m] > 0, 4, 2), cex = 0.8)
+
+legend("bottomleft", bty = "n", cex = 0.85,
+       legend = c(sprintf("1 %% des jours les plus extrêmes (|écart| > %.3f)", seuil_m),
+                  "Début de la période de test"),
+       col = c("red", "red"), pch = c(19, NA), lty = c(NA, 2), pt.cex = c(0.6, NA))
+mtext("Source : Données FTSE 100, Yahoo Finance", side = 1, line = 3, adj = 1,
+      cex = 0.8, col = "grey40")
+
+c(seuil = seuil_m, nombre_de_jours = length(hors_m))
+```
+
+## RSI
+
+### Pourquoi cette variable ?
+
+Le **RSI** (*Relative Strength Index*) mesure la part des hausses dans les mouvements récents, sur une échelle de 0 à 100 :
+
+$$\text{RSI}_t = 100 - \frac{100}{1 + RS_t}, \qquad RS_t = \frac{\text{hausse moyenne}}{\text{baisse moyenne (en valeur absolue)}}.$$
+
+- proche de **100** : le marché a presque uniquement monté sur la période (« suracheté », un repli est possible) ;
+- proche de **0** : il a presque uniquement baissé (« survendu », un rebond est possible) ;
+- autour de **50** : hausses et baisses s'équilibrent.
+
+Par convention, on parle de suracheté au-dessus de 70 et de survendu au-dessous de 30. Nous prenons une période de **14 séances** et le lissage de Wilder : les 14 premières hausses et baisses sont moyennées, puis chaque nouvelle moyenne vaut $(13 \times \text{ancienne moyenne} + \text{nouvelle valeur}) / 14$.
+
+### Construction
+
+```{r}
+rsi <- function(prix, n = 14) {
+  delta  <- c(NA, diff(prix))
+  hausse <- pmax(delta, 0)
+  baisse <- pmax(-delta, 0)
+
+  moy_h <- moy_b <- rep(NA_real_, length(prix))
+  moy_h[n + 1] <- mean(hausse[2:(n + 1)])      # première moyenne : simple
+  moy_b[n + 1] <- mean(baisse[2:(n + 1)])
+
+  for (i in (n + 2):length(prix)) {            # ensuite : lissage de Wilder
+    moy_h[i] <- (moy_h[i - 1] * (n - 1) + hausse[i]) / n
+    moy_b[i] <- (moy_b[i - 1] * (n - 1) + baisse[i]) / n
+  }
+  100 - 100 / (1 + moy_h / moy_b)
+}
+
+rsi_14 <- rsi(prix, 14)
+
+summary(rsi_14)
+```
+
+### Contrôle sur un exemple
+
+```{r}
+# Première valeur (15e séance) recalculée à la main
+d <- diff(prix[1:15])
+100 - 100 / (1 + mean(pmax(d, 0)) / mean(pmax(-d, 0))) - rsi_14[15]
+```
+
+## Graphique des moyennes mobiles et du RSI
+
+Les 120 dernières séances de l'apprentissage (la période est indiquée dans le titre).
+
+```{r}
+#| fig-width: 10
+#| fig-height: 9
+zoom <- (max(train) - 119):max(train)
+d    <- ftse$Date[zoom]
+periode <- paste0("du ", format(d[1], "%d/%m/%Y"), " au ", format(d[length(d)], "%d/%m/%Y"),
+                  " (fin de l'apprentissage)")
+
+par(mfrow = c(3, 1), mar = c(3, 4, 3, 1))
+
+plot(d, prix[zoom], type = "l", lwd = 2, xaxt = "n", xlab = "", ylab = "Points",
+     main = paste("Cours de clôture du FTSE 100 et moyennes mobiles à 5 séances\n", periode))
+axis.Date(1, at = seq(d[1], d[length(d)], by = "month"), format = "%b %Y")
+lines(d, mm_simple(prix, 5)[zoom], col = "blue", lty = 2, lwd = 2)
+lines(d, mm_ponderee(prix, 5)[zoom], col = "red", lwd = 2)
+legend("topleft", bty = "n", legend = c("Cours", "Moyenne simple", "Moyenne pondérée"),
+       col = c("black", "blue", "red"), lty = c(1, 2, 1), lwd = 2)
+
+plot(d, prix[zoom], type = "l", lwd = 2, xaxt = "n", xlab = "", ylab = "Points",
+     main = paste("Cours de clôture du FTSE 100 et moyennes mobiles à 20 séances\n", periode))
+axis.Date(1, at = seq(d[1], d[length(d)], by = "month"), format = "%b %Y")
+lines(d, mm_simple(prix, 20)[zoom], col = "blue", lty = 2, lwd = 2)
+lines(d, mm_ponderee(prix, 20)[zoom], col = "red", lwd = 2)
+legend("topleft", bty = "n", legend = c("Cours", "Moyenne simple", "Moyenne pondérée"),
+       col = c("black", "blue", "red"), lty = c(1, 2, 1), lwd = 2)
+
+par(mar = c(4, 4, 3, 1))
+plot(d, rsi_14[zoom], type = "l", xaxt = "n", xlab = "", ylab = "RSI", ylim = c(0, 100),
+     main = paste("RSI à 14 séances\n", periode))
+axis.Date(1, at = seq(d[1], d[length(d)], by = "month"), format = "%b %Y")
+abline(h = c(30, 70), col = "red", lty = 2)
+text(d[1], c(30, 70), c("survendu", "suracheté"), pos = 3, col = "red", cex = 0.8)
+mtext("Source : Données FTSE 100, Yahoo Finance", side = 1, line = 3, adj = 1,
+      cex = 0.8, col = "grey40")
+
+par(mfrow = c(1, 1))
+```
+
+## Corrélation des moyennes mobiles et du RSI avec le FTSE
+
+Corrélation, sur l'apprentissage, de chaque variable du jour $t$ avec le rendement du FTSE de $t+1$.
+
+```{r}
+techniques <- data.frame(ecart_mm5, ecart_mm20, ecart_mmp5, ecart_mmp20, rsi_14)
+lignes     <- train[train + 1 <= max(train)]
+
+resultat <- sapply(techniques, function(x) {
+  ok <- complete.cases(x[lignes], rf[lignes + 1])
+  c(correlation = cor(x[lignes][ok], rf[lignes + 1][ok]),
+    n = sum(ok), borne_5pct = 1.96 / sqrt(sum(ok)))
+})
+
+knitr::kable(round(t(resultat), 3))
+```
+
+# Corrélations entre les variables
+
+Nous voulons des variables **corrélées avec la cible** (le rendement du FTSE du lendemain) mais **peu corrélées entre elles** : deux variables très corrélées apportent la même information.
+
+## Assemblage
+
+Chaque ligne $t$ regroupe les variables connues à la clôture de $t$ ; la cible est le rendement du FTSE en $t+1$. La colonne `Date` est la date des variables, `Date_cible` celle de la séance prévue.
+
+```{r}
+tab <- data.frame(
+  Date       = ftse$Date,
+  Date_cible = c(ftse$Date[-1], NA),
+  # Variables macro
+  r_gbpusd = aligne$r_gbpusd,
+  z_gpr    = z_gpr,
+  d_vix    = d_vix,
+  var20_us = var20_us,
+  var20_uk = var20_uk,
+  # Variables construites
+  ecart_z     = ecart_z,
+  ecart_mm5   = ecart_mm5,
+  ecart_mm20  = ecart_mm20,
+  ecart_mmp5  = ecart_mmp5,
+  ecart_mmp20 = ecart_mmp20,
+  rsi_14      = rsi_14,
+  # Cible : rendement du FTSE de la séance suivante
+  cible = c(rf[-1], NA)
+)
+
+variables <- setdiff(names(tab), c("Date", "Date_cible", "cible"))
+
+dim(tab)
+```
+
+### Contrôle des dates
+
+```{r}
+# Une ligne par séance du FTSE, sans doublon
+identical(tab$Date, ftse$Date)
+anyDuplicated(tab$Date)
+
+# Première date où chaque variable a une valeur
+data.frame(Premiere_date = sapply(tab[variables], function(x) format(tab$Date[min(which(!is.na(x)))])))
+
+# Valeurs manquantes
+colSums(is.na(tab))
+
+# La cible de la ligne du 2025-11-26 est bien le rendement du FTSE du 2025-11-27
+tab[tab$Date == as.Date("2025-11-26"), c("Date", "Date_cible", "cible")]
+ftse$Log_Rendement[ftse$Date == as.Date("2025-11-27")]
+```
+
+Les valeurs manquantes sont celles du début (fenêtres de calcul : la première ligne complète est celle de l'écart standardisé, le 2010-12-29) et la cible de la dernière séance.
+
+### Export
+
+```{r}
+# Fichier exporté : la date et les variables auxiliaires, sans la cible.
+# La variable de la ligne t est connue à la clôture de t : pour prévoir le rendement du FTSE
+# en t, on utilise la ligne t-1.
+export <- tab[, c("Date", variables)]
+write_csv(export, file.path(dossier, "ftse100_variables.csv"))
+
+dim(export)
+
+# Lignes sans valeur manquante
+c(lignes = nrow(export), lignes_completes = sum(complete.cases(export)))
+range(export$Date[complete.cases(export)])
+```
+
+```{r}
+# Apprentissage, à partir de la 251e séance (première valeur de l'écart standardisé)
+lignes <- train[train >= 251 & train + 1 <= max(train)]
+a <- tab[lignes, c(variables, "cible")]
+
+dim(a)
+colSums(is.na(a))
+```
+
+## Matrice de corrélation
+
+```{r}
+cm <- cor(a, use = "pairwise.complete.obs")
+
+knitr::kable(round(cm, 2))
+```
+
+```{r}
+#| fig-width: 9
+#| fig-height: 8
+par(oma = c(1.5, 0, 0, 0))  # place pour la source
+p <- ncol(cm)
+couleurs <- colorRampPalette(c("steelblue", "white", "firebrick"))(101)
+
+par(mar = c(7, 7, 3, 1))
+image(1:p, 1:p, t(cm[p:1, ]), zlim = c(-1, 1), col = couleurs, axes = FALSE,
+      xlab = "", ylab = "", main = "Corrélations entre variables et avec la cible")
+axis(1, 1:p, colnames(cm), las = 2, cex.axis = 0.9)
+axis(2, 1:p, rev(colnames(cm)), las = 2, cex.axis = 0.9)
+text(rep(1:p, each = p), rep(p:1, times = p), sprintf("%.2f", cm), cex = 0.7)
+abline(h = 1.5, lwd = 2)   # sépare la cible (dernière ligne) des variables
+mtext("Source : Calculs à partir des variables du projet (FTSE 100, FRED, AI-GPR, Yahoo Finance)", side = 1, outer = TRUE, line = 0, adj = 1, cex = 0.8, col = "grey40")
+par(mar = c(5, 4, 4, 2) + 0.1)
+```
+
+## Corrélation avec la cible
+
+```{r}
+avec_cible <- sort(cm[-p, "cible"], decreasing = TRUE)
+borne <- 1.96 / sqrt(nrow(a))
+
+knitr::kable(data.frame(Variable = names(avec_cible),
+                        Correlation = round(avec_cible, 3),
+                        Significative = abs(avec_cible) > borne)[order(-abs(avec_cible)), ],
+             row.names = FALSE)
+
+borne
+```
+
+## Variables très corrélées entre elles
+
+Paires de variables auxiliaires (hors cible) dont la corrélation dépasse 0,5 en valeur absolue.
+
+```{r}
+v <- cm[-p, -p]
+paires <- which(upper.tri(v) & abs(v) > 0.5, arr.ind = TRUE)
+
+knitr::kable(data.frame(Variable_1 = rownames(v)[paires[, 1]],
+                        Variable_2 = colnames(v)[paires[, 2]],
+                        Correlation = round(v[paires], 2))[order(-abs(v[paires])), ],
+             row.names = FALSE)
+```

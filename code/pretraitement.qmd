@@ -1,0 +1,275 @@
+---
+title: "Données et prétraitement"
+subtitle: "Séries temporelles avancées – Projet FTSE 100"
+author: ""
+date: today
+lang: fr
+format:
+  html:
+    toc: true
+    number-sections: false
+    code-fold: false
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+```{r}
+#| label: setup
+#| include: false
+library(readr)
+library(dplyr)
+library(timeDate)  # jours fériés de la place de Londres
+library(tseries)   # tests de stationnarité (ADF, KPSS)
+library(rugarch)   # modèles GARCH
+library(fracdiff)  # mémoire longue (FARIMA)
+```
+
+# Introduction {.unnumbered}
+
+L'objectif est de prévoir le cours de clôture de l'indice FTSE 100, qui regroupe les 100 plus grandes capitalisations de la Bourse de Londres.
+
+# Données
+
+## Importation et prétraitement
+
+Les données sont journalières : une ligne par séance de bourse, avec les prix d'ouverture (`Open`), le plus haut (`High`), le plus bas (`Low`), de clôture (`Close`), la clôture ajustée (`Adj Close`) et le volume échangé (`Volume`).
+
+```{r}
+# Le chemin fonctionne depuis code/, projet/ ou la racine
+dossier <- Find(dir.exists, c("code/données", "projet/code/données", "données"))
+
+brut <- read_csv(file.path(dossier, "FTSE100_D1.csv"), show_col_types = FALSE)
+
+head(brut)
+```
+
+### Valeurs manquantes, doublons et ordre
+
+Nous retirons d'abord la dernière ligne, datée du 24 novembre 2026. Le fichier a été enregistré ce jour-là à 16 h 11 (heure de Paris), alors que la Bourse de Londres ferme à 17 h 30 (heure de Paris) : la valeur `Close` est un cours **en cours de séance**, et non une clôture. La série s'arrête donc au 23 novembre 2026.
+
+```{r}
+donnees <- brut |> filter(Date <= as.Date("2026-11-23"))
+```
+
+Une série temporelle est une suite **ordonnée** d'observations. Avant tout calcul, chaque date doit apparaître une seule fois et les lignes doivent être rangées chronologiquement, sinon les retards $X_{t-1}, X_{t-2}, \dots$ n'ont pas de sens.
+
+```{r}
+c(observations       = nrow(donnees),
+  valeurs_manquantes = sum(is.na(donnees)),
+  dates_en_double    = sum(duplicated(donnees$Date)),
+  dates_non_triees   = as.numeric(is.unsorted(donnees$Date)))
+
+range(donnees$Date)
+```
+
+**Résultat :** 4 266 observations du 4 janvier 2010 au 23 novembre 2026, sans valeur manquante ni doublon, et déjà triées.
+
+### Calendrier des séances
+
+L'absence de `NA` ne garantit pas qu'aucune séance ne manque : une ligne entière peut être absente. Nous vérifions le nombre de séances par an et l'écart, en jours calendaires, entre deux lignes successives.
+
+```{r}
+# Nombre de séances par année
+table(format(donnees$Date, "%Y"))
+
+# Jours de la semaine (1 = lundi, ..., 7 = dimanche)
+table(format(donnees$Date, "%u"))
+
+# Écart en jours entre deux séances consécutives
+table(as.integer(diff(donnees$Date)))
+```
+
+**Résultat :** chaque année complète compte entre 250 et 254 séances (227 pour 2026, année en cours). Il n'y a aucune cotation le week-end, et l'écart maximal est de 5 jours, ce qui est compatible avec des jours fériés accolés à un week-end.
+
+### Confrontation avec les jours fériés
+
+Ces ordres de grandeur ne suffisent pas à repérer une ligne isolée. Nous comparons donc, date par date, les jours absents du fichier avec les jours fériés de Londres, fournis par la fonction `holidayLONDON()` du package `timeDate`.
+
+```{r}
+feries <- as.Date(holidayLONDON(2010:2026))
+
+# Tous les jours du lundi au vendredi sur la période
+jours <- seq(min(donnees$Date), max(donnees$Date), by = "day")
+jours <- jours[!format(jours, "%u") %in% c("6", "7")]
+
+# 1. Dates de la base qui ne sont pas des jours de semaine
+# On vérifie que toutes les dates qu'on a en bases sont bien des jours de la semaine et non des Samedi ou Dimanche.
+donnees$Date[!donnees$Date %in% jours] # Good, aucun Sam et Di
+
+# Jours de semaine sans cotation dans le fichier
+absents <- jours[!jours %in% donnees$Date]
+
+c(jours_lundi_vendredi = length(jours),
+  seances_observees    = nrow(donnees),
+  jours_absents        = length(absents),
+  absents_feries       = sum(absents %in% feries),
+  feries_avec_cotation = sum(donnees$Date %in% feries))
+
+# Jours absents qui ne sont pas fériés
+absents[!absents %in% feries]
+```
+
+Sur 140 jours de semaine absents, 138 sont des jours fériés, et aucun jour férié ne comporte de cotation.
+
+Deux dates restent inexpliquées. Nous regardons les séances qui les encadrent.
+
+```{r}
+donnees |>
+  filter(Date %in% as.Date(c("2012-05-25", "2012-05-29",
+                             "2020-12-21", "2020-12-23"))) |>
+  select(Date, Open, Close)
+```
+
+**Résultat :** le **28 mai 2012** et le **22 décembre 2020** sont des séances manquantes dans le fichier.
+
+### Ajout des séances (28 mai et 22 décembre)
+
+Nous ajoutons la séance du 28 mai 2012 à partir des [données historiques d'Investing.com](https://www.investing.com/indices/uk-100-historical-data). Cette source est cohérente avec notre fichier : les séances voisines concordent à l'arrondi près, l'ouverture du 28 mai (5 351,53) est égale à la clôture du 25 mai, et sa clôture (5 356,34) est égale à l'ouverture du 29 mai. Même chose et vérification pour le 22 décembre 2020.
+
+```{r}
+# Source : Investing.com, FTSE 100, données journalières
+seances_ajoutees <- tibble(
+  Date        = as.Date(c("2012-05-28", "2020-12-22")),
+  Open        = c(5351.53, 6416.32),
+  High        = c(5413.83, 6457.47),
+  Low         = c(5341.34, 6382.61),
+  Close       = c(5356.34, 6453.16),
+  `Adj Close` = c(5356.34, 6453.16),
+  Volume      = c(510690000, 613670000)
+)
+
+donnees <- donnees |>
+  bind_rows(seances_ajoutees) |>
+  distinct(Date, .keep_all = TRUE) |>  # évite un doublon si le bloc est relancé
+  arrange(Date)
+
+# Contrôle après ajout
+donnees |>
+  filter(between(Date, as.Date("2012-05-25"), as.Date("2012-05-30")) |
+         between(Date, as.Date("2020-12-21"), as.Date("2020-12-24"))) |>
+  select(Date, Open, Close)
+
+nrow(donnees)
+
+# Jours absents encore inexpliqués
+absents <- jours[!jours %in% donnees$Date]
+absents[!absents %in% feries]
+```
+
+**Résultat :** la série compte désormais 4 268 séances, et tous les jours de semaine absents sont des jours fériés.
+
+**Hypothèse de travail :** les modèles ARMA supposent des observations **régulièrement espacées**. Nous prenons comme unité de temps la **séance de bourse** et non le jour calendaire : $t-1$ désigne la séance précédente, qu'elle date de la veille ou du vendredi d'avant. Nous n'ajoutons donc aucune valeur pour les week-ends et jours fériés : le marché est fermé, il n'y a rien à imputer.
+
+### Cohérence des prix et du volume
+
+```{r}
+donnees |>
+  summarise(
+    prix_non_positifs   = sum(Close <= 0),
+    ohlc_incoherents    = sum(High < pmax(Open, Close) - 1e-6 |
+                              Low  > pmin(Open, Close) + 1e-6),
+    close_different_adj = sum(abs(Close - `Adj Close`) > 1e-6),
+    volumes_nuls        = sum(Volume == 0)
+  )
+
+# Séances sans volume
+donnees |> filter(Volume == 0)
+
+# Part des séances où l'ouverture est égale à la clôture précédente
+# (à 5 points près, ce qui représente environ 0,05 % du niveau de l'indice en 2026)
+# (en 2010, avec un indice vers 5 500 points, 5 points représentent environ 0,09 %)
+donnees |>
+  mutate(egal = abs(Open - lag(Close)) < 5) |>
+  filter(!is.na(egal)) |>
+  group_by(annee = format(Date, "%Y")) |>
+  summarise(part = round(mean(egal), 3)) |>
+  print(n = Inf)
+```
+
+**Résultats :**
+
+- Les prix sont tous positifs (on pourra prendre leur logarithme) et les quatre prix d'une même séance sont cohérents entre eux.
+- `Close` et `Adj Close` sont identiques : nous utilisons `Close`.
+- Une seule séance a un volume nul (1er juillet 2024). Le volume n'intervient pas dans l'analyse univariée.
+- À 5 points près, la colonne `Open` reproduit presque toujours la clôture précédente. Elle n'apporte donc pas d'information propre sur l'ouverture : il faudra s'en méfier si l'on construit des variables explicatives.
+
+### Correction du volume du 1er juillet 2024
+
+La séance du 1er juillet 2024 a bien eu lieu (le prix a varié au cours de la journée), mais son volume vaut 0 : il s'agit d'une donnée manquante. Nous la remplaçons par la valeur des [données historiques d'Investing.com](https://www.investing.com/indices/uk-100-historical-data), soit 662,72 millions. Autour de cette date, les prix des deux sources concordent à l'arrondi près, mais leurs volumes diffèrent parfois : cette valeur est donc à lire comme un ordre de grandeur.
+
+```{r}
+# Source : Investing.com, FTSE 100, volume du 1er juillet 2024
+donnees <- donnees |>
+  mutate(Volume = replace(Volume, Date == as.Date("2024-07-01"), 662720000))
+
+# Contrôle après correction
+donnees |>
+  filter(between(Date, as.Date("2024-06-28"), as.Date("2024-07-02"))) |>
+  select(Date, Close, Volume)
+
+sum(donnees$Volume == 0)
+```
+
+### Bilan
+
+```{r}
+ftse <- donnees |>
+  select(Date, Close) |>
+  mutate(
+    Log_Prix      = log(Close),
+    Rendement     = (Close - lag(Close)) / lag(Close),
+    Log_Rendement = 100 * (Log_Prix - lag(Log_Prix))
+  )
+
+nrow(ftse)
+head(ftse)
+```
+
+Nous construisons quatre séries à partir du cours de clôture $P_t$ :
+
+| Série         | Variable        | Définition                        |
+|---------------|-----------------|-----------------------------------|
+| Prix          | `Close`         | $P_t$                             |
+| Log-prix      | `Log_Prix`      | $\log P_t$                        |
+| Rendement     | `Rendement`     | $R_t = (P_t - P_{t-1}) / P_{t-1}$ |
+| Log-rendement | `Log_Rendement` | $r_t = 100\,(\log P_t - \log P_{t-1})$ (en %) |
+
+La première valeur des deux rendements est manquante (`NA`), faute de séance précédente.
+
+La série étudiée est le cours de clôture $P_t$ du FTSE 100 sur **4 268 séances**, du 4 janvier 2010 au 23 novembre 2026. Les deux séances absentes du fichier source (28 mai 2012 et 22 décembre 2020) ont été ajoutées, et le volume manquant du 1er juillet 2024 a été complété (source : Investing.com). Aucune normalisation n'est nécessaire à ce stade.
+
+## Découpe apprentissage et test
+
+**Pourquoi ?** Pour juger une prévision, il faut la comparer à des observations que le modèle n'a **jamais vues**. Nous mettons donc de côté la fin de la série avant de modéliser.
+
+Les **250 dernières séances**, soit environ un an, forment le test ; les précédentes forment l'apprentissage. La découpe est **chronologique** (on prévoit le futur à partir du passé) et sera la même pour tous les modèles.
+
+```{r}
+h_test <- 250
+n      <- nrow(ftse)
+train  <- 1:(n - h_test)        # positions des lignes d'apprentissage
+test   <- (n - h_test + 1):n    # positions des 250 dernières lignes
+appr   <- ftse[train, ]         # échantillon d'apprentissage
+
+c(apprentissage = length(train), test = length(test))
+range(ftse$Date[train])
+range(ftse$Date[test])
+```
+
+**Résultat :** l'apprentissage compte **4 018 séances**, du 4 janvier 2010 au 26 novembre 2025, et le test **250 séances**, du 27 novembre 2025 au 23 novembre 2026.
+
+## Export
+
+Les données prétraitées sont enregistrées dans `ftse100_pretraite.csv`, le fichier lu par les autres documents.
+
+```{r}
+# Toutes les colonnes d'origine (corrigées) + les séries construites
+export <- donnees |>
+  left_join(select(ftse, Date, Log_Prix, Rendement, Log_Rendement), by = "Date")
+
+write_csv(export, file.path(dossier, "ftse100_pretraite.csv"), na = "")
+
+dim(export)
+```
